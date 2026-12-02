@@ -20,15 +20,29 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
 import re
 import shlex
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Mapping
+
+try:
+    from benchmarks import keel_credentials
+except ImportError:
+    _cred_spec = importlib.util.spec_from_file_location(
+        "keel_credentials",
+        Path(__file__).resolve().parents[1] / "keel_credentials.py",
+    )
+    assert _cred_spec is not None and _cred_spec.loader is not None
+    keel_credentials = importlib.util.module_from_spec(_cred_spec)
+    sys.modules[_cred_spec.name] = keel_credentials
+    _cred_spec.loader.exec_module(keel_credentials)
 
 try:
     from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
@@ -132,6 +146,7 @@ _PROVIDER_ENV: Mapping[str, tuple[str, tuple[str, ...]]] = {
         "ANTHROPIC_API_KEY",
         ("KEEL_ANTHROPIC_BASE_URL", "ANTHROPIC_BASE_URL"),
     ),
+    "grok": ("XAI_API_KEY", ("KEEL_GROK_BASE_URL",)),
     "custom": ("KEEL_CUSTOM_API_KEY", ("KEEL_CUSTOM_BASE_URL",)),
 }
 
@@ -142,6 +157,8 @@ _HARBOR_TO_KEEL_PROVIDER: Mapping[str, str] = {
     "openai": "openai",
     "openai-responses": "openai",
     "anthropic": "anthropic",
+    "grok": "grok",
+    "xai": "grok",
     "custom": "custom",
 }
 
@@ -155,6 +172,7 @@ _PROVIDER_KEY_SOURCES: Mapping[str, tuple[str, ...]] = {
     "neuralwatt": ("NEURALWATT_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+    "grok": ("XAI_API_KEY",),
     "custom": ("KEEL_CUSTOM_API_KEY",),
 }
 _PROVIDER_BASE_URL_SOURCES: Mapping[str, tuple[str, ...]] = {
@@ -169,6 +187,7 @@ _PROVIDER_BASE_URL_SOURCES: Mapping[str, tuple[str, ...]] = {
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_API_BASE",
     ),
+    "grok": ("KEEL_GROK_BASE_URL",),
     "custom": ("KEEL_CUSTOM_BASE_URL",),
 }
 
@@ -220,6 +239,7 @@ class KeelAgent(BaseInstalledAgent):
                 "NEURALWATT_API_KEY",
                 "OPENAI_API_KEY",
                 "ANTHROPIC_API_KEY",
+                "XAI_API_KEY",
                 "KEEL_CUSTOM_API_KEY",
             ],
             base_url_candidate_names=[
@@ -228,6 +248,7 @@ class KeelAgent(BaseInstalledAgent):
                 "OPENAI_BASE_URL",
                 "KEEL_ANTHROPIC_BASE_URL",
                 "ANTHROPIC_BASE_URL",
+                "KEEL_GROK_BASE_URL",
                 "KEEL_CUSTOM_BASE_URL",
             ],
         ),
@@ -240,6 +261,8 @@ class KeelAgent(BaseInstalledAgent):
             "neuralwatt": "NEURALWATT_API_KEY",
             "openai": "OPENAI_API_KEY",
             "anthropic": "ANTHROPIC_API_KEY",
+            "grok": "XAI_API_KEY",
+            "xai": "XAI_API_KEY",
             "custom": "KEEL_CUSTOM_API_KEY",
             "default": "NEURALWATT_API_KEY",
         },
@@ -247,6 +270,8 @@ class KeelAgent(BaseInstalledAgent):
             "neuralwatt": "KEEL_NEURALWATT_BASE_URL",
             "openai": "KEEL_OPENAI_BASE_URL",
             "anthropic": "KEEL_ANTHROPIC_BASE_URL",
+            "grok": "KEEL_GROK_BASE_URL",
+            "xai": "KEEL_GROK_BASE_URL",
             "custom": "KEEL_CUSTOM_BASE_URL",
             "default": "KEEL_NEURALWATT_BASE_URL",
         },
@@ -255,6 +280,8 @@ class KeelAgent(BaseInstalledAgent):
             "openai": ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
             "openai-responses": ModelApiFormat.OPENAI_RESPONSES,
             "anthropic": ModelApiFormat.ANTHROPIC_MESSAGES,
+            "grok": ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
+            "xai": ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
             "custom": ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
             "default": ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
         },
@@ -276,6 +303,7 @@ class KeelAgent(BaseInstalledAgent):
         benchmark: str = _DEFAULT_BENCHMARK,
         task_id: str | None = None,
         trial: int | str = 0,
+        tool_mode: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -299,6 +327,16 @@ class KeelAgent(BaseInstalledAgent):
             raise ValueError(f"trial must be an integer, got {trial!r}") from exc
         if self._trial < 0:
             raise ValueError("trial must be at least 0")
+
+        if tool_mode is None:
+            self._tool_mode: str | None = None
+        else:
+            normalized_mode = str(tool_mode).strip().lower()
+            if normalized_mode not in ("code", "direct"):
+                raise ValueError(
+                    f"tool_mode must be 'code' or 'direct', got {tool_mode!r}"
+                )
+            self._tool_mode = normalized_mode
 
         self._binary_path = self._resolve_host_path(
             binary_path,
@@ -844,12 +882,18 @@ class KeelAgent(BaseInstalledAgent):
         workspace = self._workspace(environment)
         env = self._runtime_env_dict(target)
         chat_log = self._logs_path(_CHAT_LOG_NAME)
+        tool_mode_flag = (
+            f"--tool-mode {_quote(self._tool_mode)} "
+            if self._tool_mode is not None
+            else ""
+        )
         command = (
             "set -eu; set -o pipefail; "
             f"set -a; . {_quote(self._runtime_env)}; set +a; "
             f"{_quote(self._keel_executable)} chat {_quote(target)} "
             f"--workspace {_quote(workspace)} "
             f"--prompt {_quote(instruction)} --yes --jobs "
+            f"{tool_mode_flag}"
             f"--max-turns {self._max_turns} --budget-discipline "
             f"< /dev/null 2>&1 | tee {_quote(chat_log)}"
         )
@@ -888,14 +932,24 @@ class KeelAgent(BaseInstalledAgent):
             "KEEL_MCP": "0",
             "NO_COLOR": "1",
         }
+        provider = target.partition("/")[0]
         api_key = getattr(connection, "api_key", None)
+        if not api_key and provider not in _NO_KEY_REQUIRED:
+            try:
+                api_key = keel_credentials.resolve_stored_credential(
+                    provider, refresh=True
+                )
+            except keel_credentials.CredentialStoreError as exc:
+                raise RuntimeError(str(exc)) from exc
         if api_key:
             env[api_key_env] = api_key
-        elif target.partition("/")[0] not in _NO_KEY_REQUIRED:
+        elif provider not in _NO_KEY_REQUIRED:
             raise RuntimeError(
                 f"no API key was resolved for keel target {target!r}. Set "
-                f"{api_key_env} on the host (or pass --agent-env {api_key_env}=...). "
-                "For a keyless OpenAI-compatible endpoint use keel_target=custom/default."
+                f"{api_key_env} on the host (or pass --agent-env {api_key_env}=...), "
+                f"or authenticate with `keel auth login {provider}` / "
+                f"`keel auth set {provider}`. For a keyless OpenAI-compatible "
+                "endpoint use keel_target=custom/default."
             )
         base_url = getattr(connection, "execution_base_url", None)
         if base_url:
@@ -1013,8 +1067,14 @@ class KeelAgent(BaseInstalledAgent):
             "protocol": self._trace_protocol(target, session),
             "binary_sha256": self._binary_sha256,
             "binary_path": self._keel_executable or self._remote_binary,
+            "tool_mode": (
+                session.get("tool_mode") if session else self._tool_mode
+            ),
             "turns": turns,
             "tool_calls": session["tool_calls"] if session else None,
+            "script_tool_calls": (
+                session.get("script_tool_calls") if session else None
+            ),
             "tokens": tokens,
             "summary_tokens": summary["tokens"] if summary else None,
             "wall_clock_s": (
@@ -1261,6 +1321,7 @@ class KeelAgent(BaseInstalledAgent):
             return None
         meta: dict[str, Any] = {}
         messages: list[dict[str, Any]] = []
+        script_tool_calls = 0
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -1279,6 +1340,8 @@ class KeelAgent(BaseInstalledAgent):
                 meta = record
             elif kind == "message" and isinstance(record.get("message"), dict):
                 messages.append(record["message"])
+            elif kind == "script_tool":
+                script_tool_calls += 1
 
         if not messages and not meta:
             return None
@@ -1326,8 +1389,10 @@ class KeelAgent(BaseInstalledAgent):
             "model": meta.get("model"),
             "protocol": meta.get("protocol"),
             "workspace": meta.get("workspace"),
+            "tool_mode": meta.get("tool_mode"),
             "turns": assistant_turns,
             "tool_calls": tool_calls,
+            "script_tool_calls": script_tool_calls,
             "stop_reason": last_stop,
             "tokens": totals,
         }

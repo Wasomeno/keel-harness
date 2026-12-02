@@ -605,3 +605,25 @@ fn none_strips_every_cache_control_from_an_anthropic_request() {
     assert!(!text.contains("cache_control"), "{text}");
     assert!(encoded.cache_warnings.is_empty());
 }
+
+#[test]
+fn adaptive_thinking_uses_output_config_effort_and_disables_cleanly() {
+    let adaptive = AnthropicMessages::new(
+        Compat::for_protocol(ProtocolId::AnthropicMessages).adaptive_thinking(true),
+    );
+    let xhigh_req = Request::new("claude-opus-5-5")
+        .messages(vec![Message::user("plan")])
+        .reasoning(keel_llm_types::ReasoningEffort::Xhigh);
+    let encoded = adaptive.encode(&xhigh_req).unwrap();
+    assert_eq!(encoded.body["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(encoded.body["output_config"], json!({"effort": "xhigh"}));
+
+    let off_req = Request::new("claude-sonnet-5-5")
+        .messages(vec![Message::user("fast")])
+        .temperature(0.2)
+        .reasoning(keel_llm_types::ReasoningEffort::Off);
+    let off_encoded = adaptive.encode(&off_req).unwrap();
+    assert_eq!(off_encoded.body["thinking"], json!({"type": "disabled"}));
+    assert!(off_encoded.body.get("output_config").is_none());
+    assert!(off_encoded.body.get("temperature").is_some());
+}

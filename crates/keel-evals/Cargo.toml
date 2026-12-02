@@ -9,10 +9,13 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+keel-bot-harness.workspace = true
 keel-core.workspace = true
 keel-llm-catalog.workspace = true
+keel-llm-protocol.workspace = true
 keel-llm-route.workspace = true
 keel-llm-types.workspace = true
+keel-optmem.workspace = true
 keel-testkit.workspace = true
 keel-tools.workspace = true
 futures-util.workspace = true

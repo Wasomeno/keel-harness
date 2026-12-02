@@ -14,23 +14,25 @@ use futures_util::StreamExt;
 
 use keel_llm_route::{Client, RetryPolicy, Route};
 use keel_llm_types::{
-    CachePolicy, ErrorKind, LlmError, LlmEvent, Message, RepairNote, ReplayTarget, Request,
-    StopReason, ToolChoice, ToolSpec, Usage, repair_transcript,
+    CachePolicy, ErrorKind, LlmError, LlmEvent, Message, ReasoningEffort, RepairNote, ReplayTarget,
+    Request, StopReason, ToolChoice, ToolSpec, Usage, repair_transcript,
 };
 
 use crate::assemble::Assembler;
+use crate::code_mode::ScriptToolRecord;
 use crate::compact::{
     COMPACTION_PROMPT, CompactionReason, CompactionStats, SUMMARY_MIN_OUTPUT_TOKENS,
     compacted_view_with_budget, is_verbatim_user_message, summary_message, summary_output_budget,
     user_message_budget, view_tokens,
 };
-use crate::prompt::{DEFAULT_SYSTEM_PROMPT, effective_system_prompt};
-use crate::store::CompactionRecord;
+use crate::instructions::ProjectInstructions;
+use crate::prompt::{DEFAULT_SYSTEM_PROMPT, default_working_rules, effective_system_prompt};
+use crate::store::{CompactionRecord, SubagentLogRecord};
 use crate::test_loop::{TestRun, TestStatus};
 use crate::tokens::{
     estimate_message_tokens, estimate_messages_tokens, estimate_request_input_tokens,
 };
-use crate::working_memory::{WORKING_MEMORY_HEADER, WorkingMemory, parse_summary};
+use crate::working_memory::{ObservedFacts, WORKING_MEMORY_HEADER, WorkingMemory, parse_summary};
 
 /// Somewhere messages go as they enter history, in order.
 ///
@@ -49,6 +51,13 @@ pub trait SessionSink: Send + Sync + std::fmt::Debug {
     /// The latest visible-test status changed. The default is a no-op for
     /// sinks that only care about messages.
     fn test_status(&self, _status: &TestStatus) {}
+
+    /// A child subagent finished execution. The default is a no-op for sinks
+    /// that only care about messages.
+    fn subagent(&self, _record: &SubagentLogRecord) {}
+
+    /// A script child completed or was refused, outside model history.
+    fn script_tool(&self, _record: &ScriptToolRecord) {}
 }
 
 #[derive(Debug)]
@@ -63,6 +72,7 @@ pub struct Session {
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    pub reasoning: Option<ReasoningEffort>,
     pub cache: CachePolicy,
     pub retry: RetryPolicy,
     sink: Option<Arc<dyn SessionSink>>,
@@ -84,6 +94,9 @@ pub struct Session {
     /// structured copy exists so a later compaction can merge rather than
     /// summarize a summary.
     working_memory: Option<WorkingMemory>,
+    /// Deterministic file/command facts observed from child calls inside
+    /// `script` since the latest compaction.
+    pending_script_facts: ObservedFacts,
 }
 
 #[derive(Debug)]
@@ -125,6 +138,7 @@ impl Session {
             tools: Vec::new(),
             max_output_tokens: None,
             temperature: None,
+            reasoning: None,
             cache: CachePolicy::Auto,
             retry: RetryPolicy::default(),
             sink: None,
@@ -132,6 +146,7 @@ impl Session {
             compaction_usage: Usage::default(),
             test_status: TestStatus::default(),
             working_memory: None,
+            pending_script_facts: ObservedFacts::default(),
         }
     }
 
@@ -141,6 +156,11 @@ impl Session {
     pub fn with_sink(mut self, sink: Arc<dyn SessionSink>) -> Self {
         self.sink = Some(sink);
         self
+    }
+
+    /// Attaches or replaces the session sink in place.
+    pub fn set_sink(&mut self, sink: Arc<dyn SessionSink>) {
+        self.sink = Some(sink);
     }
 
     /// Appends to history and tells the sink. Every history append goes through
@@ -161,6 +181,29 @@ impl Session {
     pub fn with_system(mut self, system: impl Into<String>) -> Self {
         let system = system.into();
         self.append_system(&system);
+        self
+    }
+
+    /// Appends discovered project instructions after the prompt already in
+    /// effect. Empty instructions leave [`Session::system`] unchanged.
+    pub fn with_project_instructions(mut self, instructions: &ProjectInstructions) -> Self {
+        if let Some(rendered) = instructions.render() {
+            self.append_system(&rendered);
+        }
+        self
+    }
+
+    /// Sets `host_prompt` as the opening system prompt and appends
+    /// [`default_working_rules`] after it, replacing only the default
+    /// coding-agent identity paragraph.
+    ///
+    /// Empty or whitespace-only text leaves [`Session::system`] unchanged.
+    pub fn with_host_system(mut self, host_prompt: impl Into<String>) -> Self {
+        let host = host_prompt.into();
+        let host = host.trim();
+        if !host.is_empty() {
+            self.system = effective_system_prompt(Some(host), Some(default_working_rules()));
+        }
         self
     }
 
@@ -194,6 +237,11 @@ impl Session {
 
     pub fn with_temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningEffort) -> Self {
+        self.reasoning = Some(reasoning);
         self
     }
 
@@ -265,6 +313,11 @@ impl Session {
         self.working_memory = Some(memory);
     }
 
+    /// Restores uncompacted child `script` facts recovered from a session log.
+    pub fn restore_script_facts(&mut self, facts: ObservedFacts) {
+        self.pending_script_facts.merge(&facts);
+    }
+
     /// History plus an injected memory block when a resumed or legacy summary
     /// did not already carry one. The block is request-scoped, not logged, so
     /// the persisted transcript keeps its original shape.
@@ -289,6 +342,26 @@ impl Session {
         self.test_status.record(run);
         if let Some(sink) = &self.sink {
             sink.test_status(&self.test_status);
+        }
+    }
+
+    /// Records one completed child subagent summary on the session sink.
+    pub fn note_subagent(&self, record: &SubagentLogRecord) {
+        if let Some(sink) = &self.sink {
+            sink.subagent(record);
+        }
+    }
+
+    pub(crate) fn note_script_tool(&mut self, record: &ScriptToolRecord) {
+        if !record.files.is_empty() || record.command.is_some() {
+            let delta = ObservedFacts {
+                files: record.files.clone(),
+                commands: record.command.clone().into_iter().collect(),
+            };
+            self.pending_script_facts.merge(&delta);
+        }
+        if let Some(sink) = &self.sink {
+            sink.script_tool(record);
         }
     }
 
@@ -457,6 +530,9 @@ impl Session {
         if let Some(temperature) = self.temperature {
             request = request.temperature(temperature);
         }
+        if let Some(effort) = self.reasoning {
+            request = request.reasoning(effort);
+        }
         request
     }
 
@@ -536,7 +612,8 @@ impl Session {
         // Scan before anything is dropped. Deterministic facts come from the
         // harness, not the model, and a later compaction merges this scan with
         // the structured memory from the previous cut.
-        let observed = WorkingMemory::observe(&self.history);
+        let mut observed = WorkingMemory::observe(&self.history);
+        observed.merge(&self.pending_script_facts);
         let previous_memory = self.working_memory.clone();
         let mut prompt_memory = previous_memory.clone().unwrap_or_default();
         prompt_memory.merge_observed(&observed);
@@ -747,6 +824,7 @@ impl Session {
         }
         self.history = view;
         self.working_memory = Some(memory);
+        self.pending_script_facts.clear();
 
         let stats = CompactionStats {
             reason,

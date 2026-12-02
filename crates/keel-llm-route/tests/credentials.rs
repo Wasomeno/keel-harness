@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use keel_llm_protocol::openai_chat::OpenAiChat;
 use keel_llm_route::{
     Auth, CREDENTIALS_VERSION, Client, CredentialError, CredentialRef, CredentialSource,
-    CredentialStore, Framing, Route, SecretResolver, StoreResolver,
+    CredentialStore, Framing, OAuthTokenSet, Route, SecretResolver, StoreResolver,
 };
 use keel_llm_types::{Compat, ErrorKind, LlmEvent, Message, ProtocolId, Request};
 use keel_testkit::{Chunk, FauxProvider, Turn};
@@ -676,4 +676,256 @@ async fn concurrent_client_requests_share_one_store_read() {
                 == Some("Bearer sk-test-concurrent-client")),
         "both requests share the resolved value"
     );
+}
+
+async fn spawn_token_server(
+    responses: Vec<(&'static str, String)>,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    tokio::sync::mpsc::Receiver<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind token server");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = hits.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+
+    tokio::spawn(async move {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = val.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned()).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}/oauth2/token"), hits, rx)
+}
+
+#[test]
+fn oauth_token_set_round_trips_alongside_plain_secrets() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = store_in(&directory);
+    store.set("openai", "sk-test-plain").expect("set plain");
+
+    let tokens = OAuthTokenSet {
+        access_token: "oauth-acc-live".to_owned(),
+        refresh_token: Some("oauth-ref-live".to_owned()),
+        expires_at: Some(4_000_000_000),
+        token_type: "Bearer".to_owned(),
+        client_id: Some("grok-client".to_owned()),
+        token_url: Some("https://auth.x.ai/oauth2/token".to_owned()),
+    };
+    store.set_oauth("grok", &tokens).expect("set oauth");
+
+    assert_eq!(
+        store.list().expect("list"),
+        vec!["grok".to_owned(), "openai".to_owned()]
+    );
+    assert_eq!(
+        store.get("openai").expect("get plain").as_deref(),
+        Some("sk-test-plain")
+    );
+    assert_eq!(
+        store.get("grok").expect("get oauth as secret").as_deref(),
+        Some("oauth-acc-live")
+    );
+    assert_eq!(store.get_oauth("openai").expect("plain is not oauth"), None);
+    assert_eq!(
+        store.get_oauth("grok").expect("get oauth"),
+        Some(tokens.clone())
+    );
+
+    let raw = read_store(&store);
+    assert_eq!(raw["credentials"]["openai"], "sk-test-plain");
+    assert_eq!(raw["credentials"]["grok"]["access_token"], "oauth-acc-live");
+}
+
+#[tokio::test]
+async fn store_resolver_uses_valid_oauth_token_without_refreshing() {
+    let (token_url, hits, _rx) = spawn_token_server(vec![]).await;
+    let provider = FauxProvider::start(vec![answer_turn("oauth ok")]).await;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = store_in(&directory);
+    store
+        .set_oauth(
+            "test",
+            &OAuthTokenSet {
+                access_token: "oauth-valid-token".to_owned(),
+                refresh_token: Some("oauth-unused-refresh".to_owned()),
+                expires_at: Some(4_000_000_000),
+                token_type: "Bearer".to_owned(),
+                client_id: Some("test-client".to_owned()),
+                token_url: Some(token_url),
+            },
+        )
+        .expect("store oauth");
+
+    let client = Client::with_resolver(Arc::new(StoreResolver::new(store))).expect("client");
+    let mut stream = client
+        .stream(&route(provider.url()), &request())
+        .await
+        .expect("stream starts");
+    while let Some(event) = stream.next().await {
+        if matches!(event.expect("event"), LlmEvent::Done { .. }) {
+            break;
+        }
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let requests = provider.requests().await;
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer oauth-valid-token")
+    );
+}
+
+#[tokio::test]
+async fn store_resolver_refreshes_expired_oauth_token_and_persists_rotation() {
+    let (token_url, hits, mut token_reqs) = spawn_token_server(vec![(
+        "200 OK",
+        r#"{"access_token":"oauth-refreshed-acc","refresh_token":"oauth-rotated-ref","expires_in":3600,"token_type":"Bearer"}"#.to_owned(),
+    )])
+    .await;
+    let provider = FauxProvider::start(vec![answer_turn("refreshed ok")]).await;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = store_in(&directory);
+    store
+        .set_oauth(
+            "test",
+            &OAuthTokenSet {
+                access_token: "oauth-expired-acc".to_owned(),
+                refresh_token: Some("oauth-initial-ref".to_owned()),
+                expires_at: Some(1),
+                token_type: "Bearer".to_owned(),
+                client_id: Some("grok-client".to_owned()),
+                token_url: Some(token_url),
+            },
+        )
+        .expect("store expired oauth");
+
+    let client =
+        Client::with_resolver(Arc::new(StoreResolver::new(store.clone()))).expect("client");
+    let mut stream = client
+        .stream(&route(provider.url()), &request())
+        .await
+        .expect("refreshed stream starts");
+    while let Some(event) = stream.next().await {
+        if matches!(event.expect("event"), LlmEvent::Done { .. }) {
+            break;
+        }
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let refresh_req = token_reqs.recv().await.expect("refresh req");
+    assert!(refresh_req.contains("grant_type=refresh_token"));
+    assert!(refresh_req.contains("refresh_token=oauth-initial-ref"));
+    assert!(refresh_req.contains("client_id=grok-client"));
+
+    let requests = provider.requests().await;
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer oauth-refreshed-acc")
+    );
+
+    let persisted = store
+        .get_oauth("test")
+        .expect("read persisted")
+        .expect("oauth entry");
+    assert_eq!(persisted.access_token, "oauth-refreshed-acc");
+    assert_eq!(
+        persisted.refresh_token.as_deref(),
+        Some("oauth-rotated-ref")
+    );
+}
+
+#[tokio::test]
+async fn oauth_debug_and_refresh_errors_never_leak_tokens() {
+    let (token_url, _hits, _rx) = spawn_token_server(vec![(
+        "401 Unauthorized",
+        r#"{"error":"invalid_grant","error_description":"refresh token expired"}"#.to_owned(),
+    )])
+    .await;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = store_in(&directory);
+    store
+        .set_oauth(
+            "grok",
+            &OAuthTokenSet {
+                access_token: "secret-acc-never-leak".to_owned(),
+                refresh_token: Some("secret-ref-never-leak".to_owned()),
+                expires_at: Some(1),
+                token_type: "Bearer".to_owned(),
+                client_id: Some("grok-client".to_owned()),
+                token_url: Some(token_url),
+            },
+        )
+        .expect("store");
+    let resolver = StoreResolver::new(store.clone());
+
+    let debug_text = format!("{store:?} {resolver:?}");
+    assert!(
+        !debug_text.contains("secret-acc-never-leak"),
+        "{debug_text}"
+    );
+    assert!(
+        !debug_text.contains("secret-ref-never-leak"),
+        "{debug_text}"
+    );
+
+    let error = tokio::task::spawn_blocking(move || {
+        resolver.resolve_result(&CredentialRef::from_store("grok"))
+    })
+    .await
+    .expect("join")
+    .expect_err("expired refresh failure");
+    assert_eq!(error.kind, ErrorKind::Auth);
+    assert!(error.message.contains("grok"), "{error}");
+    assert!(error.message.contains("invalid_grant"), "{error}");
+    assert!(!error.message.contains("secret-acc-never-leak"), "{error}");
+    assert!(!error.message.contains("secret-ref-never-leak"), "{error}");
 }

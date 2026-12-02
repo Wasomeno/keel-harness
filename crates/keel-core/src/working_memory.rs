@@ -178,12 +178,69 @@ fn normalize_status(status: &str) -> String {
     }
 }
 
-/// Facts observed directly in the transcript, before merging with earlier
-/// memory.
+/// Facts observed directly in the transcript or child `script` calls, before
+/// merging with earlier memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObservedFacts {
     pub files: Vec<String>,
     pub commands: Vec<CommandFact>,
+}
+
+impl ObservedFacts {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.commands.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.files.clear();
+        self.commands.clear();
+    }
+
+    /// Observes one finished tool call (direct or `script` child) and extracts
+    /// bounded deterministic file/command facts.
+    pub fn observe_tool_call(&mut self, name: &str, arguments: &str, output: &str, is_error: bool) {
+        match name {
+            "write" | "edit" if !is_error => {
+                if let Some(path) = string_argument(arguments, "path") {
+                    self.files
+                        .push(cap_chars(&normalize_path(&path), MAX_PATH_CHARS));
+                    let files = std::mem::take(&mut self.files);
+                    self.files = dedupe_and_cap(files, MAX_FILES, |p| p.clone());
+                }
+            }
+            "apply_patch" if !is_error => {
+                if let Some(patch) = string_argument(arguments, "patch") {
+                    let paths = patch_target_paths(&patch);
+                    if !paths.is_empty() {
+                        self.files.extend(paths);
+                        let files = std::mem::take(&mut self.files);
+                        self.files = dedupe_and_cap(files, MAX_FILES, |p| p.clone());
+                    }
+                }
+            }
+            "bash" => {
+                if let Some(command) = string_argument(arguments, "command") {
+                    self.commands.push(command_fact(&command, output));
+                    let commands = std::mem::take(&mut self.commands);
+                    self.commands = dedupe_and_cap(commands, MAX_COMMANDS, |c| c.command.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        let mut files = std::mem::take(&mut self.files);
+        files.extend(other.files.iter().cloned());
+        self.files = dedupe_and_cap(files, MAX_FILES, |path| path.clone());
+
+        let mut commands = std::mem::take(&mut self.commands);
+        commands.extend(other.commands.iter().cloned());
+        self.commands = dedupe_and_cap(commands, MAX_COMMANDS, |command| command.command.clone());
+    }
 }
 
 /// The complete working memory carried across compactions and resumes.
@@ -237,8 +294,7 @@ impl WorkingMemory {
             }
         }
 
-        let mut files = Vec::new();
-        let mut commands = Vec::new();
+        let mut facts = ObservedFacts::default();
         for message in history {
             for part in &message.parts {
                 let Content::ToolCall {
@@ -255,26 +311,10 @@ impl WorkingMemory {
                 else {
                     continue;
                 };
-                match name.as_str() {
-                    "write" | "edit" if !is_error => {
-                        if let Some(path) = string_argument(arguments, "path") {
-                            files.push(cap_chars(&normalize_path(&path), MAX_PATH_CHARS));
-                        }
-                    }
-                    "bash" => {
-                        if let Some(command) = string_argument(arguments, "command") {
-                            commands.push(command_fact(&command, output));
-                        }
-                    }
-                    _ => {}
-                }
+                facts.observe_tool_call(name, arguments, output, *is_error);
             }
         }
-
-        ObservedFacts {
-            files: dedupe_and_cap(files, MAX_FILES, |path| path.clone()),
-            commands: dedupe_and_cap(commands, MAX_COMMANDS, |command| command.command.clone()),
-        }
+        facts
     }
 
     /// Adds newly observed facts to the earlier ones. Deduplication keeps the
@@ -617,6 +657,25 @@ fn string_argument(arguments: &str, key: &str) -> Option<String> {
 fn normalize_path(path: &str) -> String {
     let path = path.trim();
     path.strip_prefix("./").unwrap_or(path).to_owned()
+}
+
+fn patch_target_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let Some(rest) = line.strip_prefix("+++ ") else {
+            continue;
+        };
+        let raw = rest.split('\t').next().unwrap_or(rest).trim();
+        if raw.is_empty() || raw == "/dev/null" {
+            continue;
+        }
+        let stripped = raw.strip_prefix("b/").unwrap_or(raw);
+        let normalized = normalize_path(stripped);
+        if !normalized.is_empty() {
+            paths.push(cap_chars(&normalized, MAX_PATH_CHARS));
+        }
+    }
+    paths
 }
 
 fn command_fact(command: &str, output: &str) -> CommandFact {

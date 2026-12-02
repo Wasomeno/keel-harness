@@ -7,6 +7,18 @@
 /// The prompt every new session starts with.
 pub const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompts/default_system.md");
 
+/// The execution and grounding rules from [`DEFAULT_SYSTEM_PROMPT`], without
+/// the opening coding-agent identity paragraph.
+///
+/// Hosts with their own top-level identity (for example, a general-purpose
+/// desktop assistant that also runs non-coding chats) can compose their
+/// identity prompt with these rules instead of stacking two identities.
+pub fn default_working_rules() -> &'static str {
+    DEFAULT_SYSTEM_PROMPT
+        .split_once("\n\n")
+        .map_or(DEFAULT_SYSTEM_PROMPT, |(_, rest)| rest.trim())
+}
+
 /// Instructions injected when plan mode is enabled without shell access.
 pub const PLAN_MODE_PROMPT: &str = include_str!("prompts/plan_mode.md");
 
@@ -98,6 +110,14 @@ mod tests {
             effective_system_prompt(None, Some("extra")),
             Some("extra".to_owned())
         );
+    }
+
+    #[test]
+    fn default_working_rules_omit_opening_identity_and_keep_grounding_rules() {
+        let rules = default_working_rules();
+        assert!(!rules.contains("You are keel, a coding agent."));
+        assert!(rules.starts_with("Work from what the tools return."));
+        assert!(rules.contains("summarize what changed and what you verified."));
     }
 
     #[test]

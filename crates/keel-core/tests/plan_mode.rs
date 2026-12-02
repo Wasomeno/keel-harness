@@ -497,3 +497,62 @@ async fn plan_mode_toggles_off_and_back_on_between_turns() {
         "req3 messages should include active plan-mode prompt: {req3}"
     );
 }
+
+#[tokio::test]
+async fn plan_mode_prompt_override_replaces_default_and_cleans_up_on_toggle() {
+    let custom_prompt = "Custom host plan prompt: call show_plan and stop.";
+    let provider = FauxProvider::start(vec![
+        answer_turn("Plan card ready."),
+        answer_turn("Executing now."),
+        answer_turn("Back to planning."),
+    ])
+    .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = build(
+        provider.url().to_owned(),
+        builtin::registry(),
+        PermissionGate::AllowAll,
+        directory.path(),
+    )
+    .with_plan_mode_prompt(custom_prompt)
+    .with_plan_mode(true);
+
+    harness.run("plan it", |_| {}).await.unwrap();
+    harness.set_plan_mode(false);
+    harness.run("build it", |_| {}).await.unwrap();
+    harness.set_plan_mode(true);
+    harness.run("plan more", |_| {}).await.unwrap();
+
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 3);
+
+    let default_prompt = plan_mode_prompt(keel_tools::plan_sandbox_supported()).trim();
+
+    let req0 = requests[0].json();
+    let sys0 = system_prompt(&req0);
+    assert!(sys0.contains(custom_prompt), "{sys0}");
+    assert!(
+        !sys0.contains(default_prompt),
+        "default plan prompt must not be duplicated when host overrides it: {sys0}"
+    );
+
+    let req1 = requests[1].json();
+    assert!(!system_prompt(&req1).contains(custom_prompt));
+    assert!(req1["messages"].to_string().contains(PLAN_MODE_OFF_NOTICE));
+
+    let req2 = requests[2].json();
+    assert!(
+        req2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|msg| msg["content"].as_str())
+            .any(|text| text.contains(custom_prompt)),
+        "resumed plan-mode turn should inject custom prompt downstream: {req2}"
+    );
+    assert!(
+        !req2["messages"].to_string().contains(default_prompt),
+        "default plan prompt must not leak on re-enable: {req2}"
+    );
+}

@@ -18,6 +18,12 @@
     },
     {
       "encrypted_content": "sig_abc123",
+      "summary": [
+        {
+          "text": "I should read the file.",
+          "type": "summary_text"
+        }
+      ],
       "type": "reasoning"
     },
     {
@@ -55,7 +61,7 @@
   "model": "test-model",
   "reasoning": {
     "effort": "medium",
-    "summary": "auto"
+    "summary": "detailed"
   },
   "store": false,
   "stream": true,

@@ -115,12 +115,11 @@ async fn record_one_live_turn() {
     let key_file = std::env::var_os("KEEL_RECORD_KEY_FILE").map(PathBuf::from);
     let tool = env_or("KEEL_RECORD_TOOL", "");
     let reasoning = match env_or("KEEL_RECORD_REASONING", "").as_str() {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
         "" => None,
-        other => panic!("unknown reasoning effort {other:?}"),
+        other => Some(
+            ReasoningEffort::parse(other)
+                .unwrap_or_else(|| panic!("unknown reasoning effort {other:?}")),
+        ),
     };
 
     let (protocol_id, protocol, path, protocol_label) = protocol(&protocol_name);

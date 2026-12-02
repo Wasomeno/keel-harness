@@ -83,6 +83,9 @@ impl StdioTransport {
                 command.env(name, value);
             }
         }
+        for (name, value) in &config.env_vars {
+            command.env(name, value);
+        }
 
         let mut child = command.spawn().map_err(|error| McpError::Spawn {
             server: server.to_owned(),
@@ -518,7 +521,7 @@ async fn close_and_kill(connection: &Connection, message: String) {
     fail_pending(connection);
     let mut child = connection.child.lock().await;
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(SHUTDOWN_WAIT, child.wait()).await;
+    let _ = tokio::time::timeout(SHUTDOWN_WAIT, keel_tools::process::wait_child(&mut child)).await;
 }
 
 fn fail_pending(connection: &Connection) {

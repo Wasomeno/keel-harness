@@ -106,6 +106,7 @@ fn merge_model(
             .unwrap_or(0),
         capabilities,
         compat: overlay.compat.unwrap_or_default(),
+        reasoning_levels: overlay.reasoning_levels.unwrap_or_default(),
         deprecated: overlay
             .deprecated
             .or_else(|| fact.map(|model| model.deprecated))
@@ -222,6 +223,9 @@ fn apply_model(provider: &mut Provider, patch: ModelPatch) -> Result<(), Catalog
         if let Some(compat) = patch.compat {
             model.compat = merge_compat(model.compat, compat);
         }
+        if let Some(reasoning_levels) = patch.reasoning_levels {
+            model.reasoning_levels = reasoning_levels;
+        }
         if let Some(deprecated) = patch.deprecated {
             model.deprecated = deprecated;
         }
@@ -254,6 +258,7 @@ fn apply_model(provider: &mut Provider, patch: ModelPatch) -> Result<(), Catalog
         max_output_tokens: patch.max_output_tokens.unwrap_or(0),
         capabilities,
         compat: patch.compat.unwrap_or_default(),
+        reasoning_levels: patch.reasoning_levels.unwrap_or_default(),
         deprecated: patch.deprecated.unwrap_or(false),
     });
     Ok(())
@@ -271,6 +276,9 @@ fn merge_compat(mut base: CompatOverrides, patch: CompatOverrides) -> CompatOver
     }
     if patch.supports_reasoning.is_some() {
         base.supports_reasoning = patch.supports_reasoning;
+    }
+    if patch.supports_adaptive_thinking.is_some() {
+        base.supports_adaptive_thinking = patch.supports_adaptive_thinking;
     }
     if patch.supports_stream_options.is_some() {
         base.supports_stream_options = patch.supports_stream_options;
@@ -389,6 +397,7 @@ mod tests {
                         cache: Some(true),
                     }),
                     compat: None,
+                    reasoning_levels: None,
                     deprecated: None,
                 }],
             }],

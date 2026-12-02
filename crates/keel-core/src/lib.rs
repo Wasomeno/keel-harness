@@ -6,13 +6,16 @@
 pub mod assemble;
 pub mod budget;
 pub mod builder;
+mod code_mode;
 pub mod compact;
 pub mod hooks;
+pub mod instructions;
 pub mod prompt;
 pub mod run;
 pub mod session;
 pub mod skills;
 pub mod store;
+pub mod subagent;
 pub mod test_loop;
 pub mod tokens;
 pub mod working_memory;
@@ -22,7 +25,8 @@ pub use budget::{
     BudgetConfig, PhaseProgress, PrematureReason, ProgressCounters, ProgressPhase,
     RESERVE_PROMPT_PREFIX, STALL_PROMPT_PREFIX, StallDetail, StallSignal,
 };
-pub use builder::build_route;
+pub use builder::{build_openai_codex_route, build_route};
+pub use code_mode::{ScriptToolRecord, ToolMode};
 pub use compact::{
     COMPACT_USER_MESSAGE_MAX_TOKENS, COMPACTION_PROMPT, CompactionReason, CompactionStats,
     SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_MIN_OUTPUT_TOKENS, SUMMARY_PREFIX, compacted_view,
@@ -30,15 +34,25 @@ pub use compact::{
     user_message_budget,
 };
 pub use hooks::HookConfig;
+pub use instructions::{
+    DEFAULT_MAX_BYTES as DEFAULT_INSTRUCTIONS_MAX_BYTES, InstructionFile, InstructionScope,
+    ProjectInstructions,
+};
 pub use prompt::{
     DEFAULT_SYSTEM_PROMPT, PLAN_MODE_OFF_NOTICE, PLAN_MODE_PROMPT, PLAN_MODE_PROMPT_WITH_BASH,
-    SYSTEM_PROMPT_SEPARATOR, effective_system_prompt, plan_mode_prompt,
+    SYSTEM_PROMPT_SEPARATOR, default_working_rules, effective_system_prompt, plan_mode_prompt,
 };
 pub use run::{Harness, RunEvent, RunOutcome, RunStop, short_limits};
 pub use session::{Session, SessionSink, StepOutcome};
 pub use skills::{LoadedSkill, Skill, SkillCatalog, SkillError, SkillTool};
 pub use store::{
     CompactionRecord, LOG_VERSION, SessionLog, SessionMeta, SessionSummary, StoreError,
+    SubagentLogRecord,
+};
+pub use subagent::{
+    AGENT_TOOL_NAME, AgentTool, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_DEPTH,
+    DEFAULT_SUBAGENT_TIMEOUT, MAX_SUBAGENT_DEPTH, SubagentCatalog, SubagentConfig,
+    SubagentDefinition, SubagentEvent, SubagentSource, WorkspaceIsolation,
 };
 pub use test_loop::{
     TestOutcome, TestRun, TestStatus, VERIFY_PROMPT_PREFIX, is_test_command, parse_test_output,

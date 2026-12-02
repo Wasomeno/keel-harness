@@ -93,6 +93,13 @@ pub enum Auth {
     Bearer {
         credential: CredentialRef,
     },
+    /// OpenAI ChatGPT / Codex subscription OAuth bearer token. Sends
+    /// `Authorization: Bearer <token>` and, when the JWT access token carries
+    /// `https://api.openai.com/auth -> chatgpt_account_id`, attaches the
+    /// `ChatGPT-Account-ID` header dynamically (including after token refresh).
+    OpenAiCodexBearer {
+        credential: CredentialRef,
+    },
     /// Sent when present. A missing variable, or a store that cannot be read,
     /// is not an error, for local servers and endpoints that accept anonymous
     /// requests.
@@ -120,6 +127,9 @@ impl Auth {
         match self {
             Self::None => "none".to_owned(),
             Self::Bearer { credential } => format!("bearer ({})", credential.sources()),
+            Self::OpenAiCodexBearer { credential } => {
+                format!("openai codex bearer ({})", credential.sources())
+            }
             Self::OptionalBearer { credential } => {
                 format!("bearer, optional ({})", credential.sources())
             }
@@ -139,6 +149,17 @@ impl Auth {
                 let value = require(resolver, credential)?;
                 Ok(ResolvedAuth {
                     headers: vec![("authorization".to_owned(), format!("Bearer {value}"))],
+                    query: Vec::new(),
+                })
+            }
+            Self::OpenAiCodexBearer { credential } => {
+                let value = require(resolver, credential)?;
+                let mut headers = vec![("authorization".to_owned(), format!("Bearer {value}"))];
+                if let Some(account_id) = crate::oauth::extract_chatgpt_account_id(&value) {
+                    headers.push(("chatgpt-account-id".to_owned(), account_id));
+                }
+                Ok(ResolvedAuth {
+                    headers,
                     query: Vec::new(),
                 })
             }
@@ -249,5 +270,35 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Auth);
         assert!(error.message.contains("OPENAI_API_KEY"));
         assert!(!error.message.contains("sk-"));
+    }
+
+    #[test]
+    fn openai_codex_bearer_attaches_chatgpt_account_id_header_from_jwt() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        struct JwtResolver(String);
+        impl SecretResolver for JwtResolver {
+            fn resolve(&self, _reference: &CredentialRef) -> Option<String> {
+                Some(self.0.clone())
+            }
+        }
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload = URL_SAFE_NO_PAD
+            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_codex_99"}}"#);
+        let jwt = format!("{header}.{payload}.sig");
+
+        let auth = Auth::OpenAiCodexBearer {
+            credential: CredentialRef::from_store("openai"),
+        };
+        let resolved = auth.apply(&JwtResolver(jwt.clone())).unwrap();
+        assert_eq!(
+            resolved.headers,
+            vec![
+                ("authorization".to_owned(), format!("Bearer {jwt}")),
+                ("chatgpt-account-id".to_owned(), "acct_codex_99".to_owned()),
+            ]
+        );
     }
 }

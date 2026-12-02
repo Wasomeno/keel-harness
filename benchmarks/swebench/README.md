@@ -56,8 +56,13 @@ version you use; the harness flags and report keys move between releases.
   `KEEL_ANTIGRAVITY_BASE_URL`, `KEEL_CUSTOM_BASE_URL`). The credential name
   follows the catalog: `XAI_API_KEY` for `grok`, `KEEL_ANTIGRAVITY_ACCESS_TOKEN`
   for `antigravity`, either `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for
-  `anthropic`, and `<PROVIDER>_API_KEY` for the rest. The runner fails before
-  pulling anything when no credential is set.
+  `anthropic`, and `<PROVIDER>_API_KEY` for the rest. When no env var is set
+  on the host, the runner also checks keel's host credential store
+  (`KEEL_CREDENTIALS` or the platform default path) under the provider key (such
+  as `grok` from `keel auth login grok`), refreshes expired OAuth access tokens
+  on the host, and passes the bearer token via `docker exec -e NAME` without
+  writing secrets into the container or argv. The runner fails before pulling
+  anything when neither an env var nor a stored credential is available.
   Use `--env NAME` to forward another host variable; a value assignment such as
   `--env NAME=VALUE` is rejected at parse time so secrets never enter argv.
 

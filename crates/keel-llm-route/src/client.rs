@@ -96,7 +96,18 @@ impl Client {
     /// One attempt. Any `Err` here is pre-stream and therefore safe to retry.
     pub async fn stream(&self, route: &Route, request: &Request) -> Result<EventStream, LlmError> {
         let encoded = route.protocol.encode(request)?;
-        let auth = route.auth.apply(self.resolver.as_ref())?;
+        let auth = {
+            let auth_spec = route.auth.clone();
+            let resolver = Arc::clone(&self.resolver);
+            tokio::task::spawn_blocking(move || auth_spec.apply(resolver.as_ref()))
+                .await
+                .map_err(|error| {
+                    LlmError::new(
+                        ErrorKind::Auth,
+                        format!("credential resolver task failed: {error}"),
+                    )
+                })??
+        };
 
         let mut url = reqwest::Url::parse(&route.endpoint).map_err(|error| {
             LlmError::new(

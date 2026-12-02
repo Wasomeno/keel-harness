@@ -15,12 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use keel_llm_types::{CachePolicy, Message};
+use keel_llm_types::{CachePolicy, Message, Usage};
 use serde::{Deserialize, Serialize};
 
+use crate::code_mode::{ScriptToolRecord, ToolMode};
 use crate::compact::CompactionReason;
 use crate::test_loop::TestStatus;
-use crate::working_memory::{MemoryStats, WorkingMemory};
+use crate::working_memory::{MemoryStats, ObservedFacts, WorkingMemory};
 
 /// Bumped when a record changes shape. A file from a newer version is refused
 /// rather than half-read.
@@ -29,10 +30,12 @@ use crate::working_memory::{MemoryStats, WorkingMemory};
 /// on the header. Version 3 adds the optional `working_memory` and `memory`
 /// counters to that record. Version 4 adds the auxiliary `bash_cwd` record, so
 /// a resumed session starts the one-shot `bash` tool in the directory the
-/// previous run left. Older files still load: missing fields default to `None`
-/// and an absent `bash_cwd` starts at the workspace root, so a version-1,
-/// version-2 or version-3 log resumes exactly as it did before.
-pub const LOG_VERSION: u32 = 4;
+/// previous run left. Version 5 adds the auxiliary `subagent` record summarizing
+/// each completed child subagent run. Older files still load: missing fields
+/// default to `None` and an absent `bash_cwd` starts at the workspace root, so
+/// older logs resume as before. Version 6 records the selected tool mode and
+/// adds auxiliary script-child audit records.
+pub const LOG_VERSION: u32 = 6;
 
 const HEADER_EXTENSION: &str = "jsonl";
 
@@ -60,6 +63,8 @@ pub struct SessionMeta {
     /// `Auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<CachePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_mode: Option<ToolMode>,
 }
 
 impl SessionMeta {
@@ -76,6 +81,7 @@ impl SessionMeta {
             max_output_tokens: None,
             temperature: None,
             cache: None,
+            tool_mode: None,
         }
     }
 
@@ -103,6 +109,11 @@ impl SessionMeta {
         self.cache = cache;
         self
     }
+
+    pub fn tool_mode(mut self, mode: ToolMode) -> Self {
+        self.tool_mode = Some(mode);
+        self
+    }
 }
 
 /// The replacement view produced by one compaction.
@@ -122,6 +133,27 @@ pub struct CompactionRecord {
     /// Bounded counters for the rendered block. Absent in older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryStats>,
+}
+
+/// Summary of one completed child subagent execution persisted as an auxiliary
+/// record in the parent session log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentLogRecord {
+    pub id: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub stop: String,
+    pub turns: usize,
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -153,6 +185,16 @@ enum Record {
     BashCwd {
         at: u64,
         cwd: String,
+    },
+    /// Summary of one completed child subagent execution. Auxiliary: ignored
+    /// when rebuilding parent message history on resume.
+    Subagent {
+        at: u64,
+        record: SubagentLogRecord,
+    },
+    ScriptTool {
+        at: u64,
+        record: ScriptToolRecord,
     },
 }
 
@@ -353,6 +395,9 @@ pub struct SessionLog {
     /// The newest `bash_cwd` record seen when the log was opened and the
     /// value each new record updates.
     bash_cwd: Mutex<Option<PathBuf>>,
+    /// Child `script` facts observed after the latest compaction when the log
+    /// was opened.
+    pending_script_facts: ObservedFacts,
 }
 
 impl SessionLog {
@@ -366,6 +411,7 @@ impl SessionLog {
             file: Mutex::new(file),
             failure: Mutex::new(None),
             bash_cwd: Mutex::new(None),
+            pending_script_facts: ObservedFacts::default(),
         };
         log.write(&Record::Meta(meta.clone()))?;
         Ok(log)
@@ -394,12 +440,21 @@ impl SessionLog {
             file: Mutex::new(file),
             failure: Mutex::new(None),
             bash_cwd: Mutex::new(stored.bash_cwd),
+            pending_script_facts: stored.pending_script_facts,
         };
         Ok((log, stored.meta, stored.messages, stored.working_memory))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Directory beside this session log where child subagent logs are stored.
+    ///
+    /// Uses a `.subagents` suffix rather than `.jsonl`, so [`list`] never
+    /// mistakes child transcripts for top-level sessions.
+    pub fn subagent_dir(&self) -> PathBuf {
+        self.path.with_extension("subagents")
     }
 
     /// The first write failure, if one happened. Appending keeps the session
@@ -435,10 +490,23 @@ impl SessionLog {
         })
     }
 
+    /// Appends one completed child subagent summary. Earlier bytes are unchanged.
+    pub fn append_subagent(&self, record: &SubagentLogRecord) -> Result<(), StoreError> {
+        self.write(&Record::Subagent {
+            at: now(),
+            record: record.clone(),
+        })
+    }
+
     /// The directory the next one-shot `bash` call should start in, restored
     /// from the newest `bash_cwd` record when the log was opened.
     pub fn bash_cwd(&self) -> Option<PathBuf> {
         self.lock_bash_cwd().clone()
+    }
+
+    /// Uncompacted child `script` facts reconstructed when the log was opened.
+    pub fn pending_script_facts(&self) -> &ObservedFacts {
+        &self.pending_script_facts
     }
 
     /// Appends one working-directory record and updates the in-memory value.
@@ -515,6 +583,21 @@ impl crate::session::SessionSink for SessionLog {
             self.note_failure(error);
         }
     }
+
+    fn subagent(&self, record: &SubagentLogRecord) {
+        if let Err(error) = self.append_subagent(record) {
+            self.note_failure(error);
+        }
+    }
+
+    fn script_tool(&self, record: &ScriptToolRecord) {
+        if let Err(error) = self.write(&Record::ScriptTool {
+            at: now(),
+            record: record.clone(),
+        }) {
+            self.note_failure(error);
+        }
+    }
 }
 
 /// The session log is the durable store behind the one-shot `bash` tool's
@@ -553,6 +636,7 @@ struct StoredLog {
     messages: Vec<Message>,
     working_memory: Option<WorkingMemory>,
     bash_cwd: Option<PathBuf>,
+    pending_script_facts: ObservedFacts,
 }
 
 fn read_state(path: &Path) -> Result<StoredLog, StoreError> {
@@ -596,6 +680,7 @@ fn read_state(path: &Path) -> Result<StoredLog, StoreError> {
     let mut messages = Vec::new();
     let mut working_memory = None;
     let mut bash_cwd = None;
+    let mut pending_script_facts = ObservedFacts::default();
     for (line, text) in numbered.iter().skip(1) {
         match serde_json::from_str::<Record>(text) {
             Ok(Record::Message { message, .. }) => messages.push(message),
@@ -610,10 +695,20 @@ fn read_state(path: &Path) -> Result<StoredLog, StoreError> {
             }) => {
                 messages = if view.is_empty() { vec![summary] } else { view };
                 working_memory = memory.map(|memory| *memory);
+                pending_script_facts.clear();
             }
             // Auxiliary state, not history.
             Ok(Record::TestStatus { .. }) => {}
             Ok(Record::BashCwd { cwd, .. }) => bash_cwd = Some(PathBuf::from(cwd)),
+            Ok(Record::Subagent { .. }) => {}
+            Ok(Record::ScriptTool { record, .. }) => {
+                if !record.files.is_empty() || record.command.is_some() {
+                    pending_script_facts.merge(&ObservedFacts {
+                        files: record.files,
+                        commands: record.command.into_iter().collect(),
+                    });
+                }
+            }
             Ok(Record::Meta(_)) => {
                 return Err(StoreError::Json {
                     path: path.to_path_buf(),
@@ -641,6 +736,7 @@ fn read_state(path: &Path) -> Result<StoredLog, StoreError> {
         messages,
         working_memory,
         bash_cwd,
+        pending_script_facts,
     })
 }
 

@@ -66,6 +66,7 @@ pub(crate) const SCRUBBED_ENV_VARS: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "KEEL_CUSTOM_API_KEY",
+    "TAVILY_API_KEY",
     "KEEL_CREDENTIALS",
     "KEEL_RECORD_KEY_FILE",
 ];

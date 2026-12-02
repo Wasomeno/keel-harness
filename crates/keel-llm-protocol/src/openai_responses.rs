@@ -22,11 +22,26 @@ use crate::protocol::{
 #[derive(Debug)]
 pub struct OpenAiResponses {
     compat: Compat,
+    /// ChatGPT Codex subscription backend (`chatgpt.com/backend-api/codex/responses`):
+    /// requires a non-empty `instructions` field on every request and rejects
+    /// `max_output_tokens`.
+    codex_backend: bool,
 }
 
 impl OpenAiResponses {
     pub fn new(compat: Compat) -> Self {
-        Self { compat }
+        Self {
+            compat,
+            codex_backend: false,
+        }
+    }
+
+    /// Responses wire encoder configured for the ChatGPT Codex OAuth backend.
+    pub fn codex(compat: Compat) -> Self {
+        Self {
+            compat,
+            codex_backend: true,
+        }
     }
 }
 
@@ -112,11 +127,11 @@ impl Protocol for OpenAiResponses {
                     let mut content: Vec<Value> = Vec::new();
                     for (part_index, part) in message.parts.iter().enumerate() {
                         match &part.content {
-                            Content::Reasoning { text: _, signature } => {
+                            Content::Reasoning { text, signature } => {
                                 flush_assistant(&mut input, &mut content);
                                 match signature {
                                     Some(signature) => {
-                                        input.push(reasoning_item(signature));
+                                        input.push(reasoning_item(Some(text), signature));
                                     }
                                     None => warnings.push(
                                         "openai-responses: dropped reasoning without encrypted content"
@@ -126,7 +141,7 @@ impl Protocol for OpenAiResponses {
                             }
                             Content::RedactedReasoning { data } => {
                                 flush_assistant(&mut input, &mut content);
-                                input.push(reasoning_item(data));
+                                input.push(reasoning_item(None, data));
                             }
                             Content::Text { text } => {
                                 content.push(json!({"type": "output_text", "text": text}));
@@ -181,9 +196,16 @@ impl Protocol for OpenAiResponses {
 
         if !instructions.is_empty() {
             body.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
+        } else if self.codex_backend {
+            body.insert(
+                "instructions".to_owned(),
+                json!("You are a helpful coding assistant."),
+            );
         }
 
-        if let Some(max) = request.max_output_tokens {
+        if let Some(max) = request.max_output_tokens
+            && !self.codex_backend
+        {
             body.insert("max_output_tokens".to_owned(), json!(max));
         }
 
@@ -200,13 +222,21 @@ impl Protocol for OpenAiResponses {
 
         if let Some(effort) = request.reasoning {
             if self.compat.supports_reasoning {
-                body.insert(
-                    "reasoning".to_owned(),
-                    json!({"effort": effort.as_str(), "summary": "auto"}),
-                );
-                // Without this the reasoning items cannot be replayed once
-                // `store` is false.
-                body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+                match effort {
+                    keel_llm_types::ReasoningEffort::Off
+                    | keel_llm_types::ReasoningEffort::None => {
+                        body.insert("reasoning".to_owned(), json!({"effort": "none"}));
+                    }
+                    _ => {
+                        body.insert(
+                            "reasoning".to_owned(),
+                            json!({"effort": effort.as_str(), "summary": "detailed"}),
+                        );
+                        // Without this the reasoning items cannot be replayed once
+                        // `store` is false.
+                        body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+                    }
+                }
             } else {
                 warnings.push(
                     "openai-responses: reasoning effort is not supported by this model; ignored"
@@ -301,6 +331,7 @@ struct Slot {
     index: usize,
     kind: SlotKind,
     text: String,
+    reasoning_summary_index: Option<u64>,
     call_id: Option<ToolCallId>,
     name: String,
     args: String,
@@ -316,6 +347,7 @@ impl Slot {
             index,
             kind: SlotKind::Message,
             text: String::new(),
+            reasoning_summary_index: None,
             call_id: None,
             name: String::new(),
             args: String::new(),
@@ -431,10 +463,12 @@ impl OpenAiResponsesDecoder {
             let slot = self.slot(item_id);
             if slot.text.is_empty() {
                 if let Some(summary) = item.get("summary").and_then(Value::as_array) {
-                    slot.text = summary
+                    let parts: Vec<&str> = summary
                         .iter()
                         .filter_map(|part| part.get("text").and_then(Value::as_str))
+                        .filter(|text| !text.is_empty())
                         .collect();
+                    slot.text = parts.join("\n\n");
                 }
             }
             (
@@ -454,9 +488,13 @@ impl OpenAiResponsesDecoder {
                 .get_mut(item_id)
                 .expect("slot exists")
                 .reasoning_done = true;
-            // The signature carries the item id as well, so a replay can send
-            // the reasoning item back exactly as it arrived.
-            let signature = json!({"id": item_id, "encrypted_content": data}).to_string();
+            // The signature carries the item id and summary array as well, so
+            // a replay can send the reasoning item back exactly as it arrived.
+            let mut sig = json!({"id": item_id, "encrypted_content": data});
+            if let Some(summary @ Value::Array(_)) = item.get("summary") {
+                sig["summary"] = summary.clone();
+            }
+            let signature = sig.to_string();
             events.push(LlmEvent::ReasoningEnd {
                 index,
                 text,
@@ -641,16 +679,34 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let summary_index = (kind == "response.reasoning_summary_text.delta")
+                    .then(|| value.get("summary_index").and_then(Value::as_u64))
+                    .flatten();
                 if !delta.is_empty() {
-                    let index = {
+                    let (index, emitted_delta) = {
                         let slot = self.slot(item_id);
                         slot.kind = SlotKind::Reasoning;
-                        slot.text.push_str(delta);
-                        slot.index
+                        let mut out = String::new();
+                        if let Some(next_idx) = summary_index {
+                            if slot.reasoning_summary_index.is_some_and(|prev| prev != next_idx)
+                                && !slot.text.is_empty()
+                                && !slot.text.ends_with("\n\n")
+                            {
+                                if slot.text.ends_with('\n') {
+                                    out.push('\n');
+                                } else {
+                                    out.push_str("\n\n");
+                                }
+                            }
+                            slot.reasoning_summary_index = Some(next_idx);
+                        }
+                        out.push_str(delta);
+                        slot.text.push_str(&out);
+                        (slot.index, out)
                     };
                     events.push(LlmEvent::ReasoningDelta {
                         index,
-                        delta: delta.to_owned(),
+                        delta: emitted_delta,
                     });
                 }
             }
@@ -801,15 +857,17 @@ impl StreamDecoder for OpenAiResponsesDecoder {
 
 /// Rebuilds a reasoning input item from a stored signature.
 ///
-/// Responses hands back an opaque `encrypted_content` blob plus an item id.
-/// Both are kept in the canonical `signature` as JSON so a `store: false`
-/// transcript can be replayed without server-side state.
-fn reasoning_item(signature: &str) -> Value {
+/// Responses hands back an opaque `encrypted_content` blob, an item id, and a
+/// required `summary` array. All three are kept in the canonical `signature` as
+/// JSON so a `store: false` transcript can be replayed without server-side
+/// state; older signatures without `summary` fall back to `text` or `[]`.
+fn reasoning_item(text: Option<&str>, signature: &str) -> Value {
     if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(signature) {
         if let Some(encrypted) = object.get("encrypted_content").and_then(Value::as_str) {
             let mut item = json!({
                 "type": "reasoning",
-                "encrypted_content": encrypted
+                "encrypted_content": encrypted,
+                "summary": summary_parts(text, object.get("summary")),
             });
             if let Some(id) = object.get("id").and_then(Value::as_str) {
                 item["id"] = json!(id);
@@ -817,7 +875,37 @@ fn reasoning_item(signature: &str) -> Value {
             return item;
         }
     }
-    json!({"type": "reasoning", "encrypted_content": signature})
+    json!({
+        "type": "reasoning",
+        "encrypted_content": signature,
+        "summary": summary_parts(text, None),
+    })
+}
+
+fn summary_parts(text: Option<&str>, stored_summary: Option<&Value>) -> Value {
+    if let Some(Value::Array(parts)) = stored_summary {
+        let valid: Vec<Value> = parts
+            .iter()
+            .filter_map(|part| {
+                let text = part.get("text").and_then(Value::as_str)?;
+                let kind = part
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("summary_text");
+                Some(json!({
+                    "type": kind,
+                    "text": text,
+                }))
+            })
+            .collect();
+        if !valid.is_empty() || parts.is_empty() {
+            return Value::Array(valid);
+        }
+    }
+    match text.filter(|t| !t.is_empty()) {
+        Some(t) => json!([{"type": "summary_text", "text": t}]),
+        None => json!([]),
+    }
 }
 
 fn parse_usage(value: &Value) -> Usage {
@@ -1097,5 +1185,142 @@ mod tests {
             .expect_err("an error frame stops the stream");
         assert_eq!(ordinary.kind, ErrorKind::ServerError);
         assert!(ordinary.is_retryable());
+    }
+
+    #[test]
+    fn replayed_reasoning_items_always_include_summary() {
+        let mut decoder = responses().decoder();
+        let frame_empty = r#"{"type":"response.output_item.done","item":{"id":"rs_empty","type":"reasoning","encrypted_content":"enc_empty","summary":[]}}"#;
+        let frame_with_text = r#"{"type":"response.output_item.done","item":{"id":"rs_text","type":"reasoning","encrypted_content":"enc_text","summary":[{"type":"summary_text","text":"step one"},{"type":"summary_text","text":"step two"}]}}"#;
+
+        let mut sigs = Vec::new();
+        for frame in [frame_empty, frame_with_text] {
+            for event in decoder.frame(frame).expect("frame decodes") {
+                if let LlmEvent::ReasoningEnd {
+                    text, signature, ..
+                } = event
+                {
+                    sigs.push((text, signature.expect("encrypted_content present")));
+                }
+            }
+        }
+        assert_eq!(sigs.len(), 2);
+
+        let assistant = Message::new(Role::Assistant)
+            .with_part(Part::reasoning(
+                sigs[0].0.clone(),
+                Some(sigs[0].1.clone()),
+                source(),
+            ))
+            .with_part(Part::reasoning(
+                sigs[1].0.clone(),
+                Some(sigs[1].1.clone()),
+                source(),
+            ))
+            // Legacy signatures stored before `summary` was captured still get `summary`.
+            .with_part(Part::reasoning(
+                "",
+                Some(r#"{"id":"rs_legacy_empty","encrypted_content":"enc_legacy_1"}"#.to_owned()),
+                source(),
+            ))
+            .with_part(Part::reasoning(
+                "legacy summary",
+                Some(r#"{"id":"rs_legacy_text","encrypted_content":"enc_legacy_2"}"#.to_owned()),
+                source(),
+            ))
+            .with_part(Part::redacted_reasoning("enc_redacted", source()));
+
+        let encoded = responses()
+            .encode(&request_with(vec![assistant]))
+            .expect("reasoning items encode");
+        let input = encoded.body["input"].as_array().expect("input array");
+        assert_eq!(input.len(), 5);
+
+        assert_eq!(
+            input[0],
+            json!({
+                "type": "reasoning",
+                "id": "rs_empty",
+                "encrypted_content": "enc_empty",
+                "summary": []
+            })
+        );
+        assert_eq!(
+            input[1],
+            json!({
+                "type": "reasoning",
+                "id": "rs_text",
+                "encrypted_content": "enc_text",
+                "summary": [
+                    {"type": "summary_text", "text": "step one"},
+                    {"type": "summary_text", "text": "step two"}
+                ]
+            })
+        );
+        assert_eq!(
+            input[2],
+            json!({
+                "type": "reasoning",
+                "id": "rs_legacy_empty",
+                "encrypted_content": "enc_legacy_1",
+                "summary": []
+            })
+        );
+        assert_eq!(
+            input[3],
+            json!({
+                "type": "reasoning",
+                "id": "rs_legacy_text",
+                "encrypted_content": "enc_legacy_2",
+                "summary": [{"type": "summary_text", "text": "legacy summary"}]
+            })
+        );
+        assert_eq!(
+            input[4],
+            json!({
+                "type": "reasoning",
+                "encrypted_content": "enc_redacted",
+                "summary": []
+            })
+        );
+    }
+
+    #[test]
+    fn reasoning_summary_parts_are_separated_by_blank_lines() {
+        let mut decoder = responses().decoder();
+        let frames = [
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"**Reading task memory**"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,"delta":"**Setting task steps**"}"#,
+            r#"{"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc_1","summary":[{"type":"summary_text","text":"**Reading task memory**"},{"type":"summary_text","text":"**Setting task steps**"}]}}"#,
+        ];
+
+        let mut streamed = String::new();
+        let mut ended = None;
+        for frame in frames {
+            for event in decoder.frame(frame).expect("frame decodes") {
+                match event {
+                    LlmEvent::ReasoningDelta { delta, .. } => streamed.push_str(&delta),
+                    LlmEvent::ReasoningEnd { text, .. } => ended = Some(text),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(streamed, "**Reading task memory**\n\n**Setting task steps**");
+        assert_eq!(
+            ended.as_deref(),
+            Some("**Reading task memory**\n\n**Setting task steps**")
+        );
+
+        let mut fallback_decoder = responses().decoder();
+        let mut fallback_text = None;
+        for event in fallback_decoder
+            .frame(r#"{"type":"response.output_item.done","item":{"id":"rs_2","type":"reasoning","encrypted_content":"enc_2","summary":[{"type":"summary_text","text":"first part"},{"type":"summary_text","text":"second part"}]}}"#)
+            .expect("frame decodes")
+        {
+            if let LlmEvent::ReasoningEnd { text, .. } = event {
+                fallback_text = Some(text);
+            }
+        }
+        assert_eq!(fallback_text.as_deref(), Some("first part\n\nsecond part"));
     }
 }

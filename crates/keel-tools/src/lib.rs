@@ -4,8 +4,10 @@
 //! decides *whether* a tool may run (permissions) or *where* it may run (the
 //! workspace sandbox) lives outside the tool.
 
+pub mod bot_memory;
 pub mod builtin;
 pub mod permissions;
+pub mod process;
 mod sandbox;
 pub mod tool;
 pub mod truncate;

@@ -438,3 +438,144 @@ async fn tools_with_plan_lists_plan_mode_tools() {
         expected
     );
 }
+
+#[tokio::test]
+async fn tools_lists_web_tools_only_when_opted_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let without_web = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["tools", "--workspace", directory.path().to_str().unwrap()])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .env_remove("KEEL_MCP")
+        .env_remove("KEEL_JOBS")
+        .env_remove("KEEL_WEB")
+        .output()
+        .await
+        .expect("keel tools runs");
+    assert!(without_web.status.success());
+    let without_web_stdout = String::from_utf8_lossy(&without_web.stdout);
+    let default_tools = listed_tools(&without_web_stdout);
+    assert!(!default_tools.contains(&"web_search"));
+    assert!(!default_tools.contains(&"web_fetch"));
+
+    let with_flag = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "tools",
+            "--web",
+            "--workspace",
+            directory.path().to_str().unwrap(),
+        ])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .env_remove("KEEL_MCP")
+        .env_remove("KEEL_JOBS")
+        .env_remove("KEEL_WEB")
+        .output()
+        .await
+        .expect("keel tools --web runs");
+    assert!(
+        with_flag.status.success(),
+        "keel tools --web failed:\n{}",
+        String::from_utf8_lossy(&with_flag.stderr)
+    );
+    let with_flag_stdout = String::from_utf8_lossy(&with_flag.stdout);
+    let flagged = listed_tools(&with_flag_stdout);
+    assert!(flagged.contains(&"web_search"), "{flagged:?}");
+    assert!(flagged.contains(&"web_fetch"), "{flagged:?}");
+
+    let with_env = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "tools",
+            "--plan",
+            "--workspace",
+            directory.path().to_str().unwrap(),
+        ])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .env_remove("KEEL_MCP")
+        .env_remove("KEEL_JOBS")
+        .env("KEEL_WEB", "1")
+        .output()
+        .await
+        .expect("keel tools --plan with KEEL_WEB=1 runs");
+    assert!(with_env.status.success());
+    let with_env_stdout = String::from_utf8_lossy(&with_env.stdout);
+    let plan_web = listed_tools(&with_env_stdout);
+    assert!(plan_web.contains(&"web_search"), "{plan_web:?}");
+    assert!(plan_web.contains(&"web_fetch"), "{plan_web:?}");
+}
+
+#[tokio::test]
+async fn tools_lists_agent_only_when_subagents_opted_in() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(directory.path().join(".claude/agents")).unwrap();
+    std::fs::write(
+        directory.path().join(".claude/agents/auditor.md"),
+        "---\nname: auditor\ndescription: Audits security invariants.\nreadOnly: true\n---\nAudit carefully.\n",
+    )
+    .unwrap();
+
+    let default = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["tools", "--workspace", directory.path().to_str().unwrap()])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .env_remove("KEEL_MCP")
+        .env_remove("KEEL_JOBS")
+        .env_remove("KEEL_WEB")
+        .env_remove("KEEL_SUBAGENTS")
+        .output()
+        .await
+        .expect("keel tools runs");
+    assert!(default.status.success());
+    let default_stdout = String::from_utf8_lossy(&default.stdout);
+    let default_tools = listed_tools(&default_stdout);
+    assert!(!default_tools.contains(&"agent"), "{default_tools:?}");
+
+    let with_flag = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "tools",
+            "--subagents",
+            "--workspace",
+            directory.path().to_str().unwrap(),
+        ])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .env_remove("KEEL_MCP")
+        .env_remove("KEEL_JOBS")
+        .env_remove("KEEL_WEB")
+        .env_remove("KEEL_SUBAGENTS")
+        .output()
+        .await
+        .expect("keel tools --subagents runs");
+    assert!(
+        with_flag.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&with_flag.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&with_flag.stdout);
+    assert!(listed_tools(&stdout).contains(&"agent"), "{stdout}");
+    assert!(stdout.contains("auditor"), "{stdout}");
+    assert!(stdout.contains("explore"), "{stdout}");
+
+    let with_env_plan = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "tools",
+            "--plan",
+            "--workspace",
+            directory.path().to_str().unwrap(),
+        ])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .env_remove("KEEL_MCP")
+        .env_remove("KEEL_JOBS")
+        .env_remove("KEEL_WEB")
+        .env("KEEL_SUBAGENTS", "1")
+        .output()
+        .await
+        .expect("keel tools --plan with KEEL_SUBAGENTS=1 runs");
+    assert!(with_env_plan.status.success());
+    assert!(
+        listed_tools(&String::from_utf8_lossy(&with_env_plan.stdout)).contains(&"agent"),
+        "agent must stay listed in plan mode so read-only subagents remain usable"
+    );
+}

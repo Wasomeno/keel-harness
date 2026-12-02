@@ -18,6 +18,7 @@ pub struct McpTool {
     remote: RemoteTool,
     client: Arc<McpClient>,
     parallel_safe: bool,
+    allowed_in_plan_mode: bool,
 }
 
 impl McpTool {
@@ -61,9 +62,15 @@ impl McpTool {
                 remote,
                 client,
                 parallel_safe,
+                allowed_in_plan_mode: false,
             },
             warning,
         ))
+    }
+
+    pub fn with_allowed_in_plan_mode(mut self, allowed: bool) -> Self {
+        self.allowed_in_plan_mode = allowed;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -123,6 +130,10 @@ impl Tool for McpTool {
         self.parallel_safe
     }
 
+    fn allowed_in_plan_mode(&self) -> bool {
+        self.allowed_in_plan_mode
+    }
+
     fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
         let client = self.client.clone();
         let remote = self.remote.name.clone();
@@ -138,7 +149,13 @@ impl Tool for McpTool {
                 result = client.call_tool(&remote, arguments, timeout) => {
                     match result {
                         Ok(result) if result.is_error => ToolOutcome::error(result.text),
-                        Ok(result) => ToolOutcome::ok(result.text),
+                        Ok(result) => {
+                            let mut outcome = ToolOutcome::ok(result.text);
+                            for image in result.images {
+                                outcome = outcome.with_image(image);
+                            }
+                            outcome
+                        }
                         Err(error) => ToolOutcome::error(format!(
                             "MCP tool `{name}` on server `{server}` failed: {error}"
                         )),

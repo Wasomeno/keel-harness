@@ -186,6 +186,15 @@ pub trait Tool: Send + Sync {
         self.read_only()
     }
 
+    /// Per-call wall-clock timeout enforced by the harness.
+    ///
+    /// Defaults to `Some(limits.timeout)`. Return `None` when the tool manages
+    /// its own bounded deadline internally (for example, a multi-turn subagent
+    /// capped by `limits.deadline`).
+    fn timeout(&self, limits: &ToolLimits) -> Option<Duration> {
+        Some(limits.timeout)
+    }
+
     fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a>;
 }
 
@@ -212,6 +221,26 @@ impl ToolRegistry {
         debug_assert_eq!(tool.spec().name, name);
         self.tools.insert(name, Arc::new(tool));
         self
+    }
+
+    /// Inserts an already-boxed tool handle, preserving stable name ordering.
+    pub fn register_arc(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
+        let name = tool.name().to_owned();
+        debug_assert_eq!(tool.spec().name, name);
+        self.tools.insert(name, tool);
+        self
+    }
+
+    /// Returns a new registry containing only tools for which `predicate`
+    /// returns `true`. Ordering stays deterministic (`BTreeMap`).
+    pub fn filter(&self, mut predicate: impl FnMut(&str, &dyn Tool) -> bool) -> Self {
+        let mut out = Self::new();
+        for (name, tool) in &self.tools {
+            if predicate(name, tool.as_ref()) {
+                out.tools.insert(name.clone(), Arc::clone(tool));
+            }
+        }
+        out
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -315,5 +344,14 @@ mod tests {
         registry.register(Echo);
         assert_eq!(registry.names(), vec!["echo"]);
         assert_eq!(registry.specs()[0].name, "echo");
+        assert_eq!(
+            registry
+                .get("echo")
+                .unwrap()
+                .timeout(&ToolLimits::default()),
+            Some(ToolLimits::default().timeout)
+        );
+        let filtered = registry.filter(|name, _| name != "echo");
+        assert!(filtered.is_empty());
     }
 }

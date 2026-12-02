@@ -29,6 +29,7 @@ fn http_config(url: &str, headers: &[(&str, &str)]) -> ServerConfig {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect(),
+        env_vars: BTreeMap::new(),
     }
 }
 

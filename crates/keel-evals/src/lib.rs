@@ -21,10 +21,12 @@
 //! sees ordinary tool results; only the unstable parts are abstracted, and the
 //! product tools in `keel-tools` are unchanged.
 
+pub mod bot;
 pub mod budget;
 pub mod check;
 pub mod fixture;
 pub mod live;
+pub mod lookup;
 pub mod normalize;
 pub mod replay;
 pub mod report;

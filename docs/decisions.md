@@ -158,6 +158,23 @@ crates and types, and [`docs/BLUEPRINT.md`](BLUEPRINT.md) for milestone ordering
   tokens. Embedders can call `Client::with_stream_idle_timeout` (clamped at 30
   years) instead of setting the environment.
 
+- **D-013 — Subagents are scoped child Harnesses behind the `agent` tool**
+  *(Decided)*: orchestrator-worker subagent delegation lives in
+  `keel-core::subagent` (preserving `keel-tools`'s model-blindness under D-002)
+  and is opt-in via `Harness::with_subagents` or CLI `--subagents` /
+  `KEEL_SUBAGENTS=1`, keeping default chat and eval cassettes unchanged.
+  Children run in isolated `Session` contexts, return compressed summaries,
+  support parallel fan-out (`parallel_safe = true` bounded by a tree-wide
+  concurrency semaphore and a shared-workspace write mutex), persist crash-safe
+  child logs under `<parent>.subagents/<id>.jsonl` (log version 5 auxiliary
+  `subagent` record) for `resume`, roll up spend into `RunOutcome::subagent_usage`
+  separately from the parent's compaction trigger, enforce strict non-escalation
+  (depth cap default 1 / ceiling 3, tool subset, plan-mode and sandbox
+  inheritance, cancellation propagation), support optional hardened
+  `git worktree` isolation outside the repo, and discover custom profiles from
+  `.codex/agents/*.toml`, `.claude/agents/*.md`, and `.keel/agents/*.{md,toml}`
+  plus `SubagentStart` / `SubagentStop` hooks.
+
 ## Open topics
 
 - **O-001 — Async runtime and concurrency model** *(Partially settled)*: `tokio`
@@ -354,8 +371,10 @@ crates and types, and [`docs/BLUEPRINT.md`](BLUEPRINT.md) for milestone ordering
   server runs with full user privileges and an HTTP server receives its
   configured headers only after `--mcp`/`KEEL_MCP=1`. Serving MCP, the optional
   GET stream, SSE resumability and OAuth remain out of scope.
-- **O-011 — Harness loop taxonomy** *(Open)*: native loop shapes beyond ReAct
-  (generate-test-repair, plan-execute, search strategies).
+- **O-011 — Harness loop taxonomy** *(Partially settled — D-013)*:
+  orchestrator-worker subagent delegation is implemented behind `agent` (D-013);
+  additional native loop shapes (generate-test-repair, search strategies) remain
+  open.
 - **O-012 — Antigravity provider enablement and consent** *(Open — M11)*:
   default enabled state, OAuth client identity (keel-owned vs user-provided),
   CLI/host labeling, account-rotation timing, and kill switch. Needs Arndev's

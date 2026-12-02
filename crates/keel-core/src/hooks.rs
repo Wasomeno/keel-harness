@@ -50,6 +50,8 @@ pub struct HookConfig {
     pre: Vec<HookHandler>,
     post: Vec<HookHandler>,
     session: Vec<HookHandler>,
+    subagent_start: Vec<HookHandler>,
+    subagent_stop: Vec<HookHandler>,
     warnings: Vec<String>,
 }
 
@@ -69,7 +71,11 @@ impl HookConfig {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pre.is_empty() && self.post.is_empty() && self.session.is_empty()
+        self.pre.is_empty()
+            && self.post.is_empty()
+            && self.session.is_empty()
+            && self.subagent_start.is_empty()
+            && self.subagent_stop.is_empty()
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -140,6 +146,105 @@ impl HookConfig {
     pub async fn post_tool(&self, call: &ToolHook<'_>, tool_response: &str) -> Result<(), String> {
         self.run_tool_event("PostToolUse", &self.post, call, Some(tool_response))
             .await
+    }
+
+    /// Runs matching `SubagentStart` handlers before a subagent starts.
+    ///
+    /// A non-zero exit or JSON deny blocks the subagent from spawning. Exit 0
+    /// stdout (or `hookSpecificOutput.additionalContext`) is returned so the
+    /// runtime can append it to the child's system prompt.
+    pub async fn subagent_start(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        agent_id: &str,
+        agent_name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, String> {
+        let matched: Vec<&HookHandler> = self
+            .subagent_start
+            .iter()
+            .filter(|handler| matcher_matches(handler.matcher.as_deref(), &[agent_name]))
+            .collect();
+        if matched.is_empty() {
+            return Ok(None);
+        }
+        let payload = json!({
+            "session_id": session_id,
+            "cwd": cwd.display().to_string(),
+            "hook_event_name": "SubagentStart",
+            "agent_id": agent_id,
+            "agent_type": agent_name,
+        });
+        let mut parts = Vec::new();
+        for handler in matched {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let outcome = handler.run(&payload, cwd, cancel).await;
+            if let Some(detail) = outcome.block_reason() {
+                return Err(hook_error("SubagentStart", &handler.label, &detail));
+            }
+            let trimmed = outcome.stdout.trim();
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(text) = value
+                    .pointer("/hookSpecificOutput/additionalContext")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    parts.push(text.to_owned());
+                }
+            } else if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+        }
+        let joined = parts.join("\n\n");
+        if joined.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(joined))
+        }
+    }
+
+    /// Runs matching `SubagentStop` handlers after a subagent completes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subagent_stop(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        agent_id: &str,
+        agent_name: &str,
+        stop_reason: &str,
+        last_message: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let matched: Vec<&HookHandler> = self
+            .subagent_stop
+            .iter()
+            .filter(|handler| matcher_matches(handler.matcher.as_deref(), &[agent_name]))
+            .collect();
+        if matched.is_empty() {
+            return Ok(());
+        }
+        let payload = json!({
+            "session_id": session_id,
+            "cwd": cwd.display().to_string(),
+            "hook_event_name": "SubagentStop",
+            "agent_id": agent_id,
+            "agent_type": agent_name,
+            "stop_reason": stop_reason,
+            "last_assistant_message": last_message,
+        });
+        for handler in matched {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let outcome = handler.run(&payload, cwd, cancel).await;
+            if let Some(detail) = outcome.block_reason() {
+                return Err(hook_error("SubagentStop", &handler.label, &detail));
+            }
+        }
+        Ok(())
     }
 
     async fn run_tool_event(
@@ -226,6 +331,8 @@ impl HookConfig {
         let mut pre = Vec::new();
         let mut post = Vec::new();
         let mut session = Vec::new();
+        let mut subagent_start = Vec::new();
+        let mut subagent_stop = Vec::new();
         collect_groups(
             path,
             "PreToolUse",
@@ -247,9 +354,25 @@ impl HookConfig {
             &mut session,
             &mut self.warnings,
         );
+        collect_groups(
+            path,
+            "SubagentStart",
+            &map.subagent_start,
+            &mut subagent_start,
+            &mut self.warnings,
+        );
+        collect_groups(
+            path,
+            "SubagentStop",
+            &map.subagent_stop,
+            &mut subagent_stop,
+            &mut self.warnings,
+        );
         self.pre.extend(pre);
         self.post.extend(post);
         self.session.extend(session);
+        self.subagent_start.extend(subagent_start);
+        self.subagent_stop.extend(subagent_stop);
     }
 }
 
@@ -343,6 +466,10 @@ struct HookMap {
     post_tool_use: Vec<HookGroupJson>,
     #[serde(default, rename = "SessionStart")]
     session_start: Vec<HookGroupJson>,
+    #[serde(default, rename = "SubagentStart")]
+    subagent_start: Vec<HookGroupJson>,
+    #[serde(default, rename = "SubagentStop")]
+    subagent_stop: Vec<HookGroupJson>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,7 +564,7 @@ impl HookHandler {
         let stderr = child.stderr.take();
         let read_stdout = read_capped(stdout, MAX_OUTPUT_BYTES);
         let read_stderr = read_capped(stderr, MAX_OUTPUT_BYTES);
-        let wait = child.wait();
+        let wait = keel_tools::process::wait_child(&mut child);
         let finished = tokio::select! {
             _ = cancel.cancelled() => None,
             result = tokio::time::timeout(self.timeout, async { tokio::join!(read_stdout, read_stderr, wait) }) => {
@@ -615,6 +742,7 @@ pub(crate) fn hook_tool_name(tool: &str) -> &str {
         "search" => "Grep",
         "apply_patch" => "apply_patch",
         "skill" => "Skill",
+        "agent" => "Agent",
         other => other,
     }
 }

@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use keel_llm_catalog::{AuthSpec, ModelSpec, Provider};
-use keel_llm_route::{Auth, CredentialRef, Framing, Route};
-use keel_llm_types::{ErrorKind, LlmError};
+use keel_llm_protocol::openai_responses::OpenAiResponses;
+use keel_llm_route::{Auth, CredentialRef, Framing, OPENAI_CODEX_RESPONSES_URL, Route};
+use keel_llm_types::{ErrorKind, LlmError, ProtocolId};
 
 pub fn build_route(provider: &Provider, model: &ModelSpec) -> Result<Route, LlmError> {
     let protocol =
@@ -39,6 +40,43 @@ pub fn build_route(provider: &Provider, model: &ModelSpec) -> Result<Route, LlmE
         auth: auth_for(&provider.id, &provider.auth),
         framing: Framing::Sse,
         headers: Vec::new(),
+        context_window: model.context_window,
+        max_output_tokens: model.max_output_tokens,
+    })
+}
+
+/// Builds a wire route targeting the OpenAI ChatGPT / Codex subscription backend
+/// (`https://chatgpt.com/backend-api/codex/responses`) using stored OAuth tokens.
+pub fn build_openai_codex_route(provider: &Provider, model: &ModelSpec) -> Result<Route, LlmError> {
+    if model.protocol != ProtocolId::OpenAiResponses {
+        return Err(LlmError::unsupported(format!(
+            "model `{}/{}` uses `{}` and is not supported on OpenAI subscription OAuth (choose a GPT-5 / Codex model)",
+            provider.id, model.id, model.protocol
+        )));
+    }
+    let protocol = OpenAiResponses::codex(model.compat());
+    let endpoint = std::env::var("KEEL_OPENAI_CODEX_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|base| format!("{}/responses", base.trim_end_matches('/')))
+        .unwrap_or_else(|| OPENAI_CODEX_RESPONSES_URL.to_owned());
+
+    Ok(Route {
+        provider: provider.id.clone().into(),
+        model: model.id.clone().into(),
+        endpoint,
+        protocol: Arc::new(protocol),
+        auth: Auth::OpenAiCodexBearer {
+            credential: CredentialRef::from_store(&provider.id),
+        },
+        framing: Framing::Sse,
+        headers: vec![
+            (
+                "openai-beta".to_owned(),
+                "responses=experimental".to_owned(),
+            ),
+            ("originator".to_owned(), "codex_cli_rs".to_owned()),
+        ],
         context_window: model.context_window,
         max_output_tokens: model.max_output_tokens,
     })
@@ -126,5 +164,32 @@ mod tests {
     fn provider_notes_do_not_leak_into_route_selection() {
         let route = build("opencode", "claude-sonnet-4-5").unwrap();
         assert_eq!(route.protocol_id(), ProtocolId::AnthropicMessages);
+    }
+
+    #[test]
+    fn builds_openai_codex_route_and_rejects_chat_models() {
+        let catalog = Catalog::builtin();
+        let (provider, responses_model) = catalog.find("openai", "gpt-5.5").expect("gpt-5.5");
+        let route = build_openai_codex_route(provider, responses_model).expect("codex route");
+        assert_eq!(route.endpoint, OPENAI_CODEX_RESPONSES_URL);
+        assert_eq!(route.protocol_id(), ProtocolId::OpenAiResponses);
+        assert!(matches!(route.auth, Auth::OpenAiCodexBearer { .. }));
+        assert!(
+            route
+                .headers
+                .iter()
+                .any(|(k, v)| k == "openai-beta" && v == "responses=experimental")
+        );
+
+        let mut req = keel_llm_types::Request::new(route.model.clone()).max_output_tokens(1024);
+        req.messages.push(keel_llm_types::Message::user("hi"));
+        let encoded = route.protocol.encode(&req).expect("encode");
+        assert!(encoded.body.get("instructions").is_some());
+        assert!(encoded.body.get("max_output_tokens").is_none());
+        assert_eq!(encoded.body.get("store"), Some(&serde_json::json!(false)));
+
+        let (provider, chat_model) = catalog.find("openai", "gpt-4.1").expect("gpt-4.1");
+        let err = build_openai_codex_route(provider, chat_model).expect_err("chat rejected");
+        assert_eq!(err.kind, ErrorKind::Unsupported);
     }
 }

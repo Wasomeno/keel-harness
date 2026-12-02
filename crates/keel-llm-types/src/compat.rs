@@ -23,6 +23,9 @@ pub struct Compat {
     pub supports_images: bool,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
+    /// Anthropic-messages models using `thinking.type = "adaptive"` and
+    /// `output_config.effort` instead of fixed `budget_tokens`.
+    pub supports_adaptive_thinking: bool,
     /// OpenAI sends usage on a final chunk only when asked.
     pub supports_stream_options: bool,
     pub supports_temperature: bool,
@@ -40,6 +43,7 @@ impl Compat {
                 supports_images: true,
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_adaptive_thinking: false,
                 supports_stream_options: true,
                 supports_temperature: true,
                 supports_tool_choice_required: true,
@@ -50,6 +54,7 @@ impl Compat {
                 supports_images: true,
                 supports_tools: true,
                 supports_reasoning: true,
+                supports_adaptive_thinking: false,
                 supports_stream_options: false,
                 supports_temperature: false,
                 supports_tool_choice_required: true,
@@ -60,6 +65,7 @@ impl Compat {
                 supports_images: true,
                 supports_tools: true,
                 supports_reasoning: true,
+                supports_adaptive_thinking: false,
                 supports_stream_options: false,
                 supports_temperature: true,
                 supports_tool_choice_required: true,
@@ -70,6 +76,7 @@ impl Compat {
                 supports_images: true,
                 supports_tools: true,
                 supports_reasoning: true,
+                supports_adaptive_thinking: false,
                 supports_stream_options: false,
                 supports_temperature: true,
                 supports_tool_choice_required: false,
@@ -90,6 +97,11 @@ impl Compat {
 
     pub fn reasoning(mut self, enabled: bool) -> Self {
         self.supports_reasoning = enabled;
+        self
+    }
+
+    pub fn adaptive_thinking(mut self, enabled: bool) -> Self {
+        self.supports_adaptive_thinking = enabled;
         self
     }
 

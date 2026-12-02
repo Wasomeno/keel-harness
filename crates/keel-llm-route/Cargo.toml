@@ -7,15 +7,18 @@ license.workspace = true
 description = "Route composition, HTTP transport, SSE framing and auth for keel"
 
 [dependencies]
-keel-llm-types.workspace = true
-keel-llm-protocol.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+keel-llm-protocol.workspace = true
+keel-llm-types.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

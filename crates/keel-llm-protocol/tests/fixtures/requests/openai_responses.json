@@ -18,6 +18,12 @@
     },
     {
       "encrypted_content": "sig_abc123",
+      "summary": [
+        {
+          "text": "I should read the file.",
+          "type": "summary_text"
+        }
+      ],
       "type": "reasoning"
     },
     {
@@ -56,7 +62,7 @@
   "prompt_cache_key": "keel-v1-4f567d0a05f6459d",
   "reasoning": {
     "effort": "medium",
-    "summary": "auto"
+    "summary": "detailed"
   },
   "store": false,
   "stream": true,

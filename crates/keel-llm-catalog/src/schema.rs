@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use keel_llm_types::ProtocolId;
+use keel_llm_types::{ProtocolId, ReasoningEffort};
 
 use crate::{AuthSpec, Capabilities, CompatOverrides};
 
@@ -140,6 +140,9 @@ pub struct OverlayModel {
     pub capabilities: Option<CapabilitiesPatch>,
     #[serde(default)]
     pub compat: Option<CompatOverrides>,
+    /// Explicit supported reasoning effort levels (`["off", "low", "high", "max"]`).
+    #[serde(default)]
+    pub reasoning_levels: Option<Vec<ReasoningEffort>>,
     #[serde(default)]
     pub deprecated: Option<bool>,
 }
@@ -225,6 +228,9 @@ pub struct ModelPatch {
     pub capabilities: Option<CapabilitiesPatch>,
     #[serde(default)]
     pub compat: Option<CompatOverrides>,
+    /// Explicit supported reasoning effort levels (`["off", "low", "high", "max"]`).
+    #[serde(default)]
+    pub reasoning_levels: Option<Vec<ReasoningEffort>>,
     #[serde(default)]
     pub deprecated: Option<bool>,
 }

@@ -14,9 +14,10 @@
 //!
 //! Resolution order is environment first, then the store. [`StoreResolver`]
 //! keeps an in-memory snapshot of the file; a miss reloads it once, and
-//! concurrent callers share that reload. There is no time-based expiry: OAuth
-//! refresh is M11, so an already-cached key stays cached until [`StoreResolver::reload`]
-//! is called or the process ends.
+//! concurrent callers share that reload. Plain API keys stay cached for the
+//! process lifetime until [`StoreResolver::reload`] is called; stored OAuth
+//! token sets track `expires_at` and automatically single-flight refresh via
+//! their `refresh_token` when expired.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use keel_llm_types::{ErrorKind, LlmError};
 
 use crate::auth::{CredentialRef, EnvResolver, SecretResolver};
+use crate::oauth::{OAuthTokenSet, default_http_client, now_epoch_secs, refresh_oauth_token};
 
 /// Full path to the credential file. Overrides the platform default.
 pub const CREDENTIALS_ENV: &str = "KEEL_CREDENTIALS";
@@ -41,6 +43,7 @@ pub const CREDENTIALS_ENV: &str = "KEEL_CREDENTIALS";
 pub const CREDENTIALS_VERSION: u32 = 1;
 
 const MAX_KEY_LENGTH: usize = 128;
+const OAUTH_EXPIRY_SKEW_SECS: u64 = 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
@@ -82,15 +85,45 @@ pub enum CredentialError {
     InvalidKey { key: String, reason: &'static str },
     #[error("credential `{key}` needs a non-empty secret")]
     EmptySecret { key: String },
+    #[error("credential `{key}` OAuth error: {message}")]
+    OAuth { key: String, message: String },
     #[error("could not encode the credential file")]
     Encode,
+}
+
+/// One entry in the persistent credential store.
+///
+/// Serializes transparently as either a plain secret string or an OAuth token set.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum StoredCredential {
+    Secret(String),
+    OAuth(OAuthTokenSet),
+}
+
+impl StoredCredential {
+    fn as_secret_str(&self) -> &str {
+        match self {
+            Self::Secret(secret) => secret.as_str(),
+            Self::OAuth(tokens) => tokens.access_token.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Debug for StoredCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Secret(_) => f.write_str("Secret([REDACTED])"),
+            Self::OAuth(tokens) => f.debug_tuple("OAuth").field(tokens).finish(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 struct CredentialFile {
     version: u32,
     #[serde(default)]
-    credentials: BTreeMap<String, String>,
+    credentials: BTreeMap<String, StoredCredential>,
 }
 
 /// The file holding stored credentials.
@@ -143,11 +176,21 @@ impl CredentialStore {
 
     /// Every stored key, sorted.
     pub fn list(&self) -> Result<Vec<String>, CredentialError> {
-        Ok(self.read_all()?.into_keys().collect())
+        Ok(self.read_all_entries()?.into_keys().collect())
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, CredentialError> {
-        Ok(self.read_all()?.get(key).cloned())
+        Ok(self
+            .read_all_entries()?
+            .get(key)
+            .map(|entry| entry.as_secret_str().to_owned()))
+    }
+
+    pub fn get_oauth(&self, key: &str) -> Result<Option<OAuthTokenSet>, CredentialError> {
+        Ok(match self.read_all_entries()?.get(key) {
+            Some(StoredCredential::OAuth(tokens)) => Some(tokens.clone()),
+            _ => None,
+        })
     }
 
     pub fn set(&self, key: &str, secret: &str) -> Result<(), CredentialError> {
@@ -157,14 +200,26 @@ impl CredentialStore {
                 key: key.to_owned(),
             });
         }
-        let mut credentials = self.read_all()?;
-        credentials.insert(key.to_owned(), secret.to_owned());
+        let mut credentials = self.read_all_entries()?;
+        credentials.insert(key.to_owned(), StoredCredential::Secret(secret.to_owned()));
+        self.write(&credentials)
+    }
+
+    pub fn set_oauth(&self, key: &str, tokens: &OAuthTokenSet) -> Result<(), CredentialError> {
+        validate_key(key)?;
+        if tokens.access_token.trim().is_empty() {
+            return Err(CredentialError::EmptySecret {
+                key: key.to_owned(),
+            });
+        }
+        let mut credentials = self.read_all_entries()?;
+        credentials.insert(key.to_owned(), StoredCredential::OAuth(tokens.clone()));
         self.write(&credentials)
     }
 
     /// Returns whether the key was present.
     pub fn remove(&self, key: &str) -> Result<bool, CredentialError> {
-        let mut credentials = self.read_all()?;
+        let mut credentials = self.read_all_entries()?;
         if credentials.remove(key).is_none() {
             return Ok(false);
         }
@@ -172,7 +227,7 @@ impl CredentialStore {
         Ok(true)
     }
 
-    fn read_all(&self) -> Result<BTreeMap<String, String>, CredentialError> {
+    fn read_all_entries(&self) -> Result<BTreeMap<String, StoredCredential>, CredentialError> {
         let bytes = match self.read_file()? {
             Some(bytes) => bytes,
             None => return Ok(BTreeMap::new()),
@@ -257,7 +312,10 @@ impl CredentialStore {
         Ok(Some(bytes))
     }
 
-    fn write(&self, credentials: &BTreeMap<String, String>) -> Result<(), CredentialError> {
+    fn write(
+        &self,
+        credentials: &BTreeMap<String, StoredCredential>,
+    ) -> Result<(), CredentialError> {
         let file = CredentialFile {
             version: CREDENTIALS_VERSION,
             credentials: credentials.clone(),
@@ -530,17 +588,41 @@ fn validate_key(key: &str) -> Result<(), CredentialError> {
 /// tests that count reloads.
 pub trait CredentialSource: Send + Sync {
     fn load(&self) -> Result<BTreeMap<String, String>, CredentialError>;
+
+    fn load_entries(&self) -> Result<BTreeMap<String, StoredCredential>, CredentialError> {
+        Ok(self
+            .load()?
+            .into_iter()
+            .map(|(key, value)| (key, StoredCredential::Secret(value)))
+            .collect())
+    }
+
+    fn persist_oauth(&self, _key: &str, _tokens: &OAuthTokenSet) -> Result<(), CredentialError> {
+        Ok(())
+    }
 }
 
 impl CredentialSource for CredentialStore {
     fn load(&self) -> Result<BTreeMap<String, String>, CredentialError> {
-        self.read_all()
+        Ok(self
+            .read_all_entries()?
+            .into_iter()
+            .map(|(key, entry)| (key, entry.as_secret_str().to_owned()))
+            .collect())
+    }
+
+    fn load_entries(&self) -> Result<BTreeMap<String, StoredCredential>, CredentialError> {
+        self.read_all_entries()
+    }
+
+    fn persist_oauth(&self, key: &str, tokens: &OAuthTokenSet) -> Result<(), CredentialError> {
+        self.set_oauth(key, tokens)
     }
 }
 
 #[derive(Default)]
 struct Snapshot {
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, StoredCredential>,
     generation: u64,
 }
 
@@ -567,41 +649,69 @@ impl StoreResolver {
     }
 
     /// Replace the cached snapshot with a fresh read. A cached key otherwise
-    /// stays cached for the process lifetime.
+    /// stays cached for the process lifetime (or until an OAuth token expires).
     pub fn reload(&self) -> Result<(), CredentialError> {
         let _guard = lock(&self.refresh);
-        let values = self.source.load()?;
+        let values = self.source.load_entries()?;
         self.replace_snapshot(values);
         Ok(())
     }
 
     fn resolve_store(&self, key: &str) -> Result<Option<String>, CredentialError> {
+        let now = now_epoch_secs();
         let observed = {
             let snapshot = read(&self.snapshot);
-            if let Some(value) = available(&snapshot.values, key) {
+            if let Some(value) = available(&snapshot.values, key, now) {
                 return Ok(Some(value));
             }
             snapshot.generation
         };
 
-        // The refresh mutex intentionally spans the blocking read: it is the
-        // single-flight gate. Cache hits never take it, and `resolve` is
-        // synchronous, called before the client's first await.
+        // The refresh mutex intentionally spans the blocking read/refresh: it
+        // is the single-flight gate. Cache hits never take it, and `resolve`
+        // is synchronous, called before the client's first await.
         let _guard = lock(&self.refresh);
+        let now = now_epoch_secs();
         {
             let snapshot = read(&self.snapshot);
             if snapshot.generation != observed {
-                return Ok(available(&snapshot.values, key));
+                if let Some(value) = available(&snapshot.values, key, now) {
+                    return Ok(Some(value));
+                }
+                if !needs_oauth_refresh(&snapshot.values, key, now) {
+                    return Ok(None);
+                }
             }
         }
-        let values = self.source.load()?;
+        let mut values = self.source.load_entries()?;
+        let now = now_epoch_secs();
+        if needs_oauth_refresh(&values, key, now)
+            && let Some(StoredCredential::OAuth(tokens)) = values.get(key).cloned()
+        {
+            let refreshed = match (
+                tokens.refresh_token.as_deref(),
+                tokens.token_url.as_deref(),
+                tokens.client_id.as_deref(),
+            ) {
+                (Some(_), Some(_), Some(_)) => refresh_oauth_blocking(key, &tokens)?,
+                _ => {
+                    return Err(CredentialError::OAuth {
+                        key: key.to_owned(),
+                        message: "access token expired and no refresh token is stored; re-run `keel auth login`".to_owned(),
+                    });
+                }
+            };
+            self.source.persist_oauth(key, &refreshed)?;
+            values.insert(key.to_owned(), StoredCredential::OAuth(refreshed));
+        }
+
         let mut snapshot = write(&self.snapshot);
         snapshot.values = values;
         snapshot.generation = snapshot.generation.wrapping_add(1);
-        Ok(available(&snapshot.values, key))
+        Ok(available(&snapshot.values, key, now_epoch_secs()))
     }
 
-    fn replace_snapshot(&self, values: BTreeMap<String, String>) {
+    fn replace_snapshot(&self, values: BTreeMap<String, StoredCredential>) {
         let mut snapshot = write(&self.snapshot);
         snapshot.values = values;
         snapshot.generation = snapshot.generation.wrapping_add(1);
@@ -635,11 +745,73 @@ impl std::fmt::Debug for StoreResolver {
     }
 }
 
-fn available(values: &BTreeMap<String, String>, key: &str) -> Option<String> {
-    values
-        .get(key)
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
+fn available(
+    values: &BTreeMap<String, StoredCredential>,
+    key: &str,
+    now_epoch_secs: u64,
+) -> Option<String> {
+    match values.get(key)? {
+        StoredCredential::Secret(value) => (!value.trim().is_empty()).then(|| value.clone()),
+        StoredCredential::OAuth(tokens) => (!tokens.access_token.trim().is_empty()
+            && !tokens.is_expired(now_epoch_secs, OAUTH_EXPIRY_SKEW_SECS))
+        .then(|| tokens.access_token.clone()),
+    }
+}
+
+fn needs_oauth_refresh(
+    values: &BTreeMap<String, StoredCredential>,
+    key: &str,
+    now_epoch_secs: u64,
+) -> bool {
+    matches!(
+        values.get(key),
+        Some(StoredCredential::OAuth(tokens))
+            if tokens.is_expired(now_epoch_secs, OAUTH_EXPIRY_SKEW_SECS)
+    )
+}
+
+fn refresh_oauth_blocking(
+    key: &str,
+    tokens: &OAuthTokenSet,
+) -> Result<OAuthTokenSet, CredentialError> {
+    let tokens_owned = tokens.clone();
+    let key_owned = key.to_owned();
+
+    let handle = std::thread::Builder::new()
+        .name("keel-oauth-refresh".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| CredentialError::OAuth {
+                    key: key_owned.clone(),
+                    message: format!("failed to start OAuth refresh runtime: {error}"),
+                })?;
+            runtime.block_on(async move {
+                let http = default_http_client().map_err(|error| CredentialError::OAuth {
+                    key: key_owned.clone(),
+                    message: error.to_string(),
+                })?;
+                let token_url = tokens_owned.token_url.as_deref().unwrap_or_default();
+                let client_id = tokens_owned.client_id.as_deref().unwrap_or_default();
+                let refresh_token = tokens_owned.refresh_token.as_deref().unwrap_or_default();
+                refresh_oauth_token(&http, token_url, client_id, refresh_token)
+                    .await
+                    .map_err(|error| CredentialError::OAuth {
+                        key: key_owned,
+                        message: error.to_string(),
+                    })
+            })
+        })
+        .map_err(|error| CredentialError::OAuth {
+            key: key.to_owned(),
+            message: format!("failed to spawn OAuth refresh thread: {error}"),
+        })?;
+
+    handle.join().map_err(|_| CredentialError::OAuth {
+        key: key.to_owned(),
+        message: "OAuth refresh worker panicked".to_owned(),
+    })?
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

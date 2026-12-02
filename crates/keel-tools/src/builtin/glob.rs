@@ -147,9 +147,11 @@ fn walk(base: &Path, root: &Path, pattern: &str, max: usize) -> Result<Vec<Strin
         }
 
         let path = entry.path();
-        let relative = path.strip_prefix(root).unwrap_or(path);
+        let outside_root = !base.starts_with(root);
+        let match_base = if outside_root { base } else { root };
+        let match_rel = path.strip_prefix(match_base).unwrap_or(path);
         let matched = if match_full_path {
-            matcher.is_match(relative)
+            matcher.is_match(match_rel)
         } else {
             entry
                 .file_name()
@@ -159,7 +161,12 @@ fn walk(base: &Path, root: &Path, pattern: &str, max: usize) -> Result<Vec<Strin
         };
 
         if matched {
-            found.push(crate::workspace::slash_path(relative));
+            let output_path = if outside_root {
+                path
+            } else {
+                path.strip_prefix(root).unwrap_or(path)
+            };
+            found.push(crate::workspace::slash_path(output_path));
             if found.len() >= max {
                 break;
             }
