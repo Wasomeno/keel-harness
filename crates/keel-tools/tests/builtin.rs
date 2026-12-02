@@ -1912,3 +1912,90 @@ fn golden_requests_pin_the_current_read_description() {
         );
     }
 }
+
+#[tokio::test]
+async fn unscoped_workspace_tools_can_glob_read_write_edit_and_search_external_paths() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let repo_canon = std::fs::canonicalize(repo.path()).unwrap();
+    let src_dir = repo_canon.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let target_file = src_dir.join("lib.rs");
+    std::fs::write(&target_file, "pub fn answer() -> i32 { 41 }\n").unwrap();
+
+    let registry = builtin::registry();
+    let ctx = ToolContext {
+        workspace: Workspace::open_unscoped(scratch.path()).unwrap(),
+        cancel: CancellationToken::new(),
+        limits: ToolLimits::default(),
+        session_state: None,
+        sandbox: false,
+        plan_mode: false,
+    };
+
+    let globbed = run(
+        &registry,
+        "glob",
+        json!({"path": repo_canon.to_str().unwrap(), "pattern": "src/**/*.rs"}),
+        &ctx,
+    )
+    .await;
+    assert!(!globbed.is_error, "{}", globbed.text);
+    assert_eq!(globbed.text, target_file.to_str().unwrap());
+
+    let read_out = run(
+        &registry,
+        "read",
+        json!({"path": target_file.to_str().unwrap()}),
+        &ctx,
+    )
+    .await;
+    assert!(!read_out.is_error, "{}", read_out.text);
+    assert!(read_out.text.contains("pub fn answer() -> i32 { 41 }"));
+
+    let edit_out = run(
+        &registry,
+        "edit",
+        json!({
+            "path": target_file.to_str().unwrap(),
+            "old_string": "41",
+            "new_string": "42"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!edit_out.is_error, "{}", edit_out.text);
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "pub fn answer() -> i32 { 42 }\n"
+    );
+
+    let extra_file = src_dir.join("new_mod.rs");
+    let write_out = run(
+        &registry,
+        "write",
+        json!({
+            "path": extra_file.to_str().unwrap(),
+            "content": "pub const OK: bool = true;\n"
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(!write_out.is_error, "{}", write_out.text);
+    assert_eq!(
+        std::fs::read_to_string(&extra_file).unwrap(),
+        "pub const OK: bool = true;\n"
+    );
+
+    if std::process::Command::new("rg").arg("--version").output().is_ok() {
+        let search_out = run(
+            &registry,
+            "search",
+            json!({"path": repo_canon.to_str().unwrap(), "pattern": "answer"}),
+            &ctx,
+        )
+        .await;
+        assert!(!search_out.is_error, "{}", search_out.text);
+        assert!(search_out.text.contains("lib.rs:1:pub fn answer() -> i32 { 42 }"));
+    }
+}

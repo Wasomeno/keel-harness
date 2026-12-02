@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Creating my own agent harness in Rust from scratch — Kevin Ananda</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #FFFFFF;
+      --surface: #FAFAF9;
+      --ink: #18181B;
+      --body: #27272A;
+      --muted: #52525B;
+      --subtle: #71717A;
+      --hairline: #E4E4E7;
+      --green: #16A34A;
+      --green-deep: #15803D;
+      --green-tint: #F0FDF4;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      font-size: 17px;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Subtle top reading progress bar */
+    .progress {
+      position: fixed;
+      top: 0;
+      left: 0;
+      height: 2.5px;
+      width: 0%;
+      background: var(--green);
+      z-index: 100;
+      transition: width 80ms linear;
+    }
+
+    /* Minimal borderless site nav */
+    header.site-header {
+      max-width: 840px;
+      margin: 0 auto;
+      padding: 32px 24px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--green);
+      display: inline-block;
+    }
+
+    nav.site-nav {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+
+    nav.site-nav a {
+      font-size: 14px;
+      color: var(--subtle);
+      text-decoration: none;
+      transition: color 150ms ease;
+    }
+
+    nav.site-nav a:hover,
+    nav.site-nav a.active {
+      color: var(--ink);
+    }
+
+    /* Main blog post container */
+    main {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 40px 24px 96px;
+    }
+
+    .post-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      color: var(--subtle);
+      margin-bottom: 18px;
+    }
+
+    .post-tag {
+      color: var(--green-deep);
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    h1 {
+      font-size: clamp(32px, 5vw, 44px);
+      line-height: 1.14;
+      letter-spacing: -0.03em;
+      font-weight: 700;
+      margin: 0 0 16px;
+      color: var(--ink);
+    }
+
+    .subtitle {
+      font-size: 19px;
+      line-height: 1.5;
+      color: var(--muted);
+      margin: 0 0 28px;
+      font-weight: 400;
+    }
+
+    .byline {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 40px;
+      font-size: 14px;
+      color: var(--subtle);
+    }
+
+    .avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--green-deep);
+      font-weight: 600;
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .byline strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Article typography */
+    h2 {
+      font-size: 26px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      margin: 60px 0 18px;
+      color: var(--ink);
+    }
+
+    h3 {
+      font-size: 19px;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
+      margin: 40px 0 14px;
+      color: var(--ink);
+    }
+
+    p {
+      margin: 0 0 18px;
+      color: var(--body);
+    }
+
+    ul {
+      margin: 0 0 22px;
+      padding-left: 20px;
+      color: var(--body);
+    }
+
+    li {
+      margin-bottom: 10px;
+      padding-left: 4px;
+    }
+
+    li::marker {
+      color: var(--green);
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--surface);
+      color: var(--ink);
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    pre {
+      margin: 20px 0 26px;
+      padding: 20px 22px;
+      background: var(--surface);
+      border-radius: 12px;
+      overflow-x: auto;
+      line-height: 1.6;
+    }
+
+    pre code {
+      background: none;
+      padding: 0;
+      font-size: 13.5px;
+      color: #18181B;
+    }
+
+    .kw { color: #15803D; font-weight: 600; }
+    .ty { color: #18181B; font-weight: 600; }
+    .cm { color: #71717A; font-style: italic; }
+
+    a {
+      color: var(--green-deep);
+      text-decoration: underline;
+      text-decoration-color: rgba(22, 163, 74, 0.35);
+      text-decoration-thickness: 1.5px;
+      text-underline-offset: 3px;
+      transition: text-decoration-color 150ms ease;
+    }
+
+    a:hover {
+      text-decoration-color: var(--green);
+    }
+
+    /* SVG figures — subtly wider than prose column */
+    figure {
+      margin: 36px -80px;
+    }
+
+    @media (max-width: 880px) {
+      figure {
+        margin: 32px 0;
+      }
+    }
+
+    figure object {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 12px;
+      background: var(--surface);
+    }
+
+    figcaption {
+      margin-top: 10px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--subtle);
+    }
+
+    /* Clean borderless takeaway callout */
+    .takeaway {
+      margin: 28px 0;
+      padding: 18px 22px;
+      background: var(--surface);
+      border-left: 3px solid var(--green);
+      border-radius: 0 8px 8px 0;
+      color: var(--ink);
+      font-size: 16.5px;
+      font-weight: 500;
+    }
+
+    /* Minimal repo showcase link at the end */
+    .repo-link {
+      margin-top: 32px;
+      padding: 24px 26px;
+      background: var(--surface);
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      text-decoration: none;
+      transition: background 150ms ease;
+    }
+
+    .repo-link:hover {
+      background: var(--green-tint);
+    }
+
+    .repo-title {
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .repo-desc {
+      font-size: 14px;
+      color: var(--muted);
+    }
+
+    .repo-cta {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--green-deep);
+      white-space: nowrap;
+    }
+
+    /* Minimal footer */
+    footer.site-footer {
+      max-width: 680px;
+      margin: 0 auto;
+      padding: 32px 24px 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font-size: 13.5px;
+      color: var(--subtle);
+    }
+
+    footer.site-footer a {
+      color: var(--subtle);
+      text-decoration: none;
+    }
+
+    footer.site-footer a:hover {
+      color: var(--ink);
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div class="progress" id="progress" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <a class="brand" href="#">
+      <span class="brand-dot" aria-hidden="true"></span>
+      kevin ananda
+    </a>
+    <nav class="site-nav" aria-label="Primary">
+      <a href="#" class="active">Writing</a>
+      <a href="https://github.com/Wasomeno/keel-harness" target="_blank" rel="noopener">Projects</a>
+      <a href="https://github.com/Wasomeno" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <article>
+      <div class="post-meta">
+        <span class="post-tag">Engineering</span>
+        <span aria-hidden="true">·</span>
+        <span>6 min read</span>
+        <span aria-hidden="true">·</span>
+        <time datetime="2026-11-26">Nov 26, 2026</time>
+      </div>
+
+      <h1>Creating my own agent harness in Rust from scratch</h1>
+      <p class="subtitle">How an AI coding agent actually works under the hood (and why I built one in Rust)</p>
+
+      <div class="byline">
+        <span class="avatar" aria-hidden="true">KA</span>
+        <span>By <strong>Kevin Ananda</strong></span>
+      </div>
+
+      <figure style="margin-top: 0; margin-bottom: 48px;">
+        <object type="image/svg+xml" data="00-hero-banner.svg" aria-label="Rust agent harness hero banner"></object>
+      </figure>
+
+      <h2>What is an agent harness?</h2>
+      <p>Strip away the demos and product launches, and an AI coding agent is surprisingly simple on paper.</p>
+      <p>A large language model on its own is a text predictor.</p>
+      <p>It takes text in and produces text out.</p>
+      <p>It cannot open a file on your laptop, run your tests, or read a compiler error.</p>
+      <p>To make a model do real work, you wrap it in a second program that sends your prompt, runs the tools the model asks for, hands the results back, and repeats until the job is done.</p>
+      <p>That wrapper is an agent harness.</p>
+
+      <figure>
+        <object type="image/svg+xml" data="01-agent-loop.svg" aria-label="The Agent Loop"></object>
+        <figcaption>The four-step cycle that turns a text model into a working agent.</figcaption>
+      </figure>
+
+      <p>The diagram above shows the whole cycle in four steps:</p>
+      <ul>
+        <li>Your Request: you give the harness a task, and it sends your message, conversation history, and available tools to the AI model.</li>
+        <li>AI Decides: the model decides whether to answer directly or ask for a tool first.</li>
+        <li>Run Tools: the harness executes the tool on your machine, checking permissions and keeping work inside your project.</li>
+        <li>Send Results: the harness captures the output, hands it back to the model, and starts the next turn.</li>
+      </ul>
+
+      <p class="takeaway">Core takeaway: the model predicts text, and the harness is the system that makes it safe, reliable, and useful on a real codebase.</p>
+
+      <p>Writing a toy loop takes an afternoon in fifty lines of code.</p>
+      <p>The hard part starts the next day: stalled streams, broken history after a cancelled call, incompatible provider APIs, full context windows, and safety boundaries on your machine.</p>
+
+      <h2>Breakdown: 5 components that make an agent harness work</h2>
+      <p>You do not need to write Rust (or be a systems engineer) to follow how a solid harness is put together, though Rust turns out to be unusually good at keeping these five pieces cleanly separated.</p>
+      <p>Each piece has one clear job, so a bug in file editing can never leak into networking or model routing.</p>
+
+      <figure>
+        <object type="image/svg+xml" data="02-five-components.svg" aria-label="5 Pieces of an Agent Harness"></object>
+        <figcaption>Five independent parts kept behind clean boundaries.</figcaption>
+      </figure>
+
+      <h3>1. Provider layer and conversation repair</h3>
+      <p>AI provider APIs look similar on paper and diverge fast in real traffic.</p>
+      <ul>
+        <li>Some providers stream text deltas; others are event-sourced and return encrypted reasoning blocks that must be sent back verbatim.</li>
+        <li>Some allow images inside tool results; others only allow text and require images in a separate user message.</li>
+        <li>Hard request deadlines kill legitimate long thinking turns, while no timeout hangs forever, so a practical harness resets an idle timer every time new bytes arrive.</li>
+      </ul>
+      <p>Before every request, a single repair pass cleans a preview of the conversation history without touching the raw log on disk.</p>
+      <p>It drops failed turns, removes incompatible reasoning blocks, downgrades unsupported images, and fills in missing tool results so every outgoing request stays valid.</p>
+      <p>In Rust, every message type, tool call, and error is modeled as a strict set of allowed shapes, so the compiler catches missing edge cases before the program ever runs.</p>
+
+      <h3>2. The loop and tool contract</h3>
+      <p>The golden rule of the loop is simple: every tool call gets exactly one result.</p>
+      <p>Even if the model invents a fake tool, sends broken arguments, gets denied by a permission prompt, times out, or gets stopped with Ctrl-C, the harness still returns a structured error result.</p>
+      <p>Two small details make a big difference here:</p>
+      <ul>
+        <li>Clear error messages tell the model what failed and what to try next (like reading a file before trying an exact edit), instead of letting it guess in circles.</li>
+        <li>Read-only tools (searching, reading files) run in parallel for speed, while edits and shell commands act as barriers so writes never collide with reads.</li>
+      </ul>
+
+      <figure>
+        <object type="image/svg+xml" data="03-parallel-reads-safe-writes.svg" aria-label="Fast Reads, Safe Edits"></object>
+        <figcaption>Read-only tools run together; edits wait their turn so nothing collides.</figcaption>
+      </figure>
+
+      <p>Rust's async model makes running read-only tools in parallel and stopping cleanly on Ctrl-C predictable, without race conditions creeping into the conversation.</p>
+      <p>External plugins (like MCP servers) and delegated subagents plug into this exact same tool contract instead of needing a second loop.</p>
+
+      <h3>3. Safety and OS boundaries</h3>
+      <p>Asking a model politely in a prompt not to touch sensitive files is not a security boundary.</p>
+      <p>Real guardrails live in the harness and the operating system:</p>
+      <ul>
+        <li>Deny-by-default permissions: nothing sensitive runs automatically, and repo configs for external plugins stay inert until you opt in.</li>
+        <li>Filesystem protection: file tools stay strictly inside the workspace root, refuse symlinks, and write to a temporary file before atomically swapping it into place so crashes never corrupt files.</li>
+        <li>OS-sandboxed plan mode: read-only planning removes write tools from the prompt and confines shell commands inside an OS sandbox with the workspace mounted read-only and network access blocked.</li>
+      </ul>
+      <p>Because Rust compiles directly to native machine code with no heavy runtime in the way, talking to OS sandboxes and safe filesystem calls feels straightforward rather than bolted on.</p>
+
+      <h3>4. Session logs and context compaction</h3>
+      <p>Storing sessions as append-only logs outside the project folder keeps your repository clean and lets you resume right after a crash.</p>
+      <p>When a long task hits the model's context window, pure prose summaries tend to drop concrete details after a couple of rounds.</p>
+      <p>A more reliable approach pairs two sources of memory:</p>
+      <ul>
+        <li>A short structured checkpoint and summary written by the model (with no tools offered).</li>
+        <li>Deterministic facts observed directly by the harness: edited files, shell commands with exit codes, and the latest test results.</li>
+      </ul>
+
+      <h3>5. Offline testing and stall detection</h3>
+      <p>A test suite that calls live AI APIs is slow, expensive, and flaky, so you will stop running it.</p>
+      <p>A maintainable harness tests its entire loop offline using a local mock server, golden request snapshots, redacted recorded exchanges, and coding tasks graded by mechanical pass/fail scripts rather than another LLM.</p>
+      <p>Real benchmark runs also show that stuck agents rarely crash loudly; they loop quietly, repeating the exact same failing call or re-running the same broken test.</p>
+      <p>Simple, countable stall rules catch those loops early and stop the run with a clear diagnosis.</p>
+
+      <h2>Building a realistic harness in Rust</h2>
+      <p>A full production harness quickly grows into a multi-crate workspace, while a 50-line toy script skips everything that actually breaks in practice. Here is the intermediate sweet spot: a clean, single-crate Rust layout that already includes protocol separation, transcript repair, workspace sandboxing, parallel read batches, and clean cancellation.</p>
+
+      <h3>Project structure</h3>
+      <p>Seven focused modules keep networking, transcript state, and filesystem access from tangling together:</p>
+      <pre><code>agent-harness/
+├── Cargo.toml
+└── src/
+    ├── main.rs        <span class="cm"># CLI entry point &amp; Ctrl-C cancellation token</span>
+    ├── types.rs       <span class="cm"># Canonical Message, Part, Source, and LlmError</span>
+    ├── protocol.rs    <span class="cm"># Provider trait (encode request + decode SSE stream)</span>
+    ├── repair.rs      <span class="cm"># Pure transcript repair pass before every request</span>
+    ├── tools.rs       <span class="cm"># Async Tool trait, registry, and built-in tools</span>
+    ├── sandbox.rs     <span class="cm"># Workspace path guard &amp; PermissionGate</span>
+    └── harness.rs     <span class="cm"># Multi-turn loop, parallel batches, and JSONL log</span></code></pre>
+
+      <h3>The Rust stack</h3>
+      <p>Five lean crates handle all the plumbing without pulling in a framework:</p>
+      <ul>
+        <li><code>tokio</code> and <code>tokio-util</code>: async runtime, per-chunk timeouts, and <code>CancellationToken</code> for clean Ctrl-C stops.</li>
+        <li><code>reqwest</code> and <code>futures-util</code>: streaming HTTP requests and concurrent batch execution via <code>join_all</code>.</li>
+        <li><code>serde</code> and <code>serde_json</code>: wire JSON encoding, tool argument parsing, and append-only JSONL session logs.</li>
+        <li><code>thiserror</code>: typed error taxonomy (<code>Retryable</code>, <code>ContextOverflow</code>, <code>Fatal</code>) so retry logic stays explicit.</li>
+        <li><code>ignore</code>: gitignore-aware file walking for workspace search and globbing.</li>
+      </ul>
+
+      <h3>1. Canonical types and pure transcript repair (<code>types.rs</code>, <code>repair.rs</code>)</h3>
+      <p>Every model-produced part carries its origin (<code>Source</code>). Before every request, <code>repair_transcript</code> produces a clean preview without mutating the raw history on disk:</p>
+      <pre><code><span class="kw">pub struct</span> <span class="ty">Source</span> {
+    <span class="kw">pub</span> provider: String,
+    <span class="kw">pub</span> model: String,
+}
+
+<span class="kw">pub enum</span> <span class="ty">Message</span> {
+    User(String),
+    Assistant {
+        source: <span class="ty">Source</span>,
+        text: Option&lt;String&gt;,
+        tool_calls: Vec&lt;<span class="ty">ToolCall</span>&gt;,
+        failed: bool,
+    },
+    ToolResult {
+        call_id: String,
+        output: String,
+        is_error: bool,
+    },
+}
+
+<span class="cm">/// Pure pass: drops failed turns and fills in any missing tool results.</span>
+<span class="kw">pub fn</span> repair_transcript(history: &amp;[<span class="ty">Message</span>]) -&gt; Vec&lt;<span class="ty">Message</span>&gt; {
+    <span class="kw">let mut</span> out = Vec::with_capacity(history.len());
+    <span class="kw">for</span> msg <span class="kw">in</span> history {
+        <span class="kw">if matches!</span>(msg, <span class="ty">Message</span>::Assistant { failed: <span class="kw">true</span>, .. }) {
+            <span class="kw">continue</span>;
+        }
+        out.push(msg.clone());
+    }
+    synthesize_missing_results(out)
+}</code></pre>
+
+      <h3>2. The provider seam (<code>protocol.rs</code>)</h3>
+      <p>Instead of letting OpenAI or Anthropic JSON leak into the session loop, each wire format implements one small trait:</p>
+      <pre><code><span class="kw">pub trait</span> <span class="ty">Protocol</span>: Send + Sync {
+    <span class="kw">fn</span> encode(&amp;<span class="kw">self</span>, req: &amp;<span class="ty">Request</span>) -&gt; Result&lt;<span class="ty">EncodedRequest</span>, <span class="ty">LlmError</span>&gt;;
+    <span class="kw">fn</span> decoder(&amp;<span class="kw">self</span>) -&gt; Box&lt;<span class="kw">dyn</span> <span class="ty">StreamDecoder</span>&gt;;
+}
+
+<span class="kw">pub trait</span> <span class="ty">StreamDecoder</span>: Send {
+    <span class="kw">fn</span> frame(&amp;<span class="kw">mut self</span>, data: &amp;str) -&gt; Result&lt;Vec&lt;<span class="ty">LlmEvent</span>&gt;, <span class="ty">LlmError</span>&gt;;
+    <span class="kw">fn</span> finish(&amp;<span class="kw">mut self</span>) -&gt; Result&lt;Vec&lt;<span class="ty">LlmEvent</span>&gt;, <span class="ty">LlmError</span>&gt;;
+}</code></pre>
+
+      <h3>3. Async tools, permissions, and workspace boundary (<code>tools.rs</code>, <code>sandbox.rs</code>)</h3>
+      <p>Tools never receive raw host paths. Every path is resolved through <code>Workspace</code>, and every call passes through a deny-by-default <code>PermissionGate</code>:</p>
+      <pre><code><span class="kw">pub enum</span> <span class="ty">PermissionGate</span> {
+    AllowAll,
+    DenyAll,
+    Ask,
+}
+
+<span class="kw">pub struct</span> <span class="ty">Workspace</span> {
+    root: PathBuf,
+}
+
+<span class="kw">impl</span> <span class="ty">Workspace</span> {
+    <span class="kw">pub fn</span> resolve(&amp;<span class="kw">self</span>, rel: &amp;str) -&gt; Result&lt;PathBuf, <span class="ty">ToolError</span>&gt; {
+        <span class="kw">let</span> path = Path::new(rel);
+        <span class="kw">if</span> path.is_absolute()
+            || path.components().any(|c| <span class="kw">matches!</span>(c, Component::ParentDir))
+        {
+            <span class="kw">return</span> Err(<span class="ty">ToolError</span>::EscapesWorkspace(rel.into()));
+        }
+        <span class="kw">let</span> joined = <span class="kw">self</span>.root.join(path).canonicalize()?;
+        <span class="kw">if</span> !joined.starts_with(&amp;<span class="kw">self</span>.root) {
+            <span class="kw">return</span> Err(<span class="ty">ToolError</span>::EscapesWorkspace(rel.into()));
+        }
+        Ok(joined)
+    }
+}</code></pre>
+
+      <h3>4. The loop with parallel read batches and write barriers (<code>harness.rs</code>)</h3>
+      <p>Consecutive read-only calls run concurrently with <code>join_all</code>. The moment a mutating tool like <code>edit</code> or <code>bash</code> appears, it acts as a barrier and runs solo, while results still land in exact call order:</p>
+      <pre><code><span class="kw">pub async fn</span> run_turn_tools(
+    registry: &amp;<span class="ty">ToolRegistry</span>,
+    ctx: &amp;<span class="ty">ToolContext</span>,
+    calls: &amp;[<span class="ty">ToolCall</span>],
+) -&gt; Vec&lt;<span class="ty">Message</span>&gt; {
+    <span class="kw">let mut</span> results = Vec::with_capacity(calls.len());
+    <span class="kw">let mut</span> i = 0;
+
+    <span class="kw">while</span> i &lt; calls.len() {
+        <span class="kw">if</span> ctx.cancel.is_cancelled() {
+            results.push(cancelled_result(&amp;calls[i]));
+            i += 1;
+            <span class="kw">continue</span>;
+        }
+
+        <span class="cm">// Collect consecutive parallel-safe (read-only) calls, up to 8 at a time.</span>
+        <span class="kw">if</span> registry.is_parallel_safe(&amp;calls[i].name) {
+            <span class="kw">let</span> end = (i..calls.len().min(i + 8))
+                .take_while(|&amp;j| registry.is_parallel_safe(&amp;calls[j].name))
+                .last()
+                .map_or(i + 1, |j| j + 1);
+
+            <span class="kw">let</span> futs = calls[i..end].iter().map(|c| execute_one(registry, ctx, c));
+            results.extend(futures_util::future::join_all(futs).<span class="kw">await</span>);
+            i = end;
+        } <span class="kw">else</span> {
+            <span class="cm">// Write / shell barrier: run solo so edits never race with reads.</span>
+            results.push(execute_one(registry, ctx, &amp;calls[i]).<span class="kw">await</span>);
+            i += 1;
+        }
+    }
+    results
+}</code></pre>
+
+      <p>Once these four seams are in place, scaling up to full production features (descriptor-relative <code>O_NOFOLLOW</code> opens, Landlock/Seatbelt sandboxes, structured compaction, MCP servers, and offline cassette replay) is incremental engineering rather than a rewrite.</p>
+
+      <h2>Why I built my own in Rust</h2>
+      <p>If you just want to ship code today, plenty of good tools already exist. Most of them are written in Python or TypeScript, which are great for moving fast.</p>
+      <p>I chose Rust to build my own from scratch for four practical reasons:</p>
+      <ul>
+        <li>One fast binary, zero setup headaches: Rust compiles down to a single executable that starts instantly, with no Python virtual environments, Node versions, or dependency mismatches to fight on a new machine.</li>
+        <li>Walls that stay walls: in a scripting language, networking, file edits, and prompt logic tend to blur into one pile over time. Rust lets you split the harness into separate packages where the compiler literally refuses to let unrelated layers import each other.</li>
+        <li>No silent surprises: an agent harness spends most of its life handling failure modes (stalled streams, cancelled tools, malformed JSON). Rust forces you to handle every error path up front, and you can forbid unsafe memory code across the whole workspace.</li>
+        <li>Real benchmark feedback: owning the whole loop let me test ideas instead of guessing. I built a second persistent terminal tool alongside regular shell commands, then watched models call it zero times across 339 actions once regular shell commands remembered their folder. I deleted it. Fewer, sharper tools beat a bigger toolbox.</li>
+      </ul>
+
+      <figure>
+        <object type="image/svg+xml" data="04-benchmark-lesson.svg" aria-label="How Real Tests Shape a Harness"></object>
+        <figcaption>Testing assumptions against real tasks reveals which tools actually matter.</figcaption>
+      </figure>
+
+      <h2>Check out the result: keel</h2>
+      <p>The final product of this research is <a href="https://github.com/Wasomeno/keel-harness" target="_blank" rel="noopener">keel</a>, my open-source agent harness written in Rust.</p>
+      <p>Everything in this breakdown is running inside it:</p>
+      <ul>
+        <li>Direct OpenAI and Anthropic wire protocol support without a third-party unified SDK.</li>
+        <li>An offline model catalog built from <a href="https://models.dev" target="_blank" rel="noopener">models.dev</a>.</li>
+        <li>Symlink-safe atomic file tools, OS-sandboxed read-only plan mode, and append-only logs with structured compaction.</li>
+        <li>Opt-in MCP and subagent support, backed by over 1,000 offline tests across Rust and Python.</li>
+      </ul>
+      <p>If you want to see how these pieces look in real code (or you are thinking about building your own harness), check out the repository and try it out.</p>
+
+      <a class="repo-link" href="https://github.com/Wasomeno/keel-harness" target="_blank" rel="noopener">
+        <div>
+          <div class="repo-title">Wasomeno / keel-harness</div>
+          <div class="repo-desc">Open-source Rust agent harness · OpenAI &amp; Anthropic wire protocols · 1,000+ offline tests</div>
+        </div>
+        <span class="repo-cta">View on GitHub →</span>
+      </a>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <span>© 2026 Kevin Ananda</span>
+    <div class="footer-links">
+      <a href="#">Back to top</a>
+      <a href="https://github.com/Wasomeno/keel-harness" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </footer>
+
+  <script>
+    const bar = document.getElementById('progress');
+    window.addEventListener('scroll', () => {
+      const h = document.documentElement;
+      const pct = (h.scrollTop / (h.scrollHeight - h.clientHeight)) * 100;
+      bar.style.width = Math.min(100, Math.max(0, pct)) + '%';
+    }, { passive: true });
+  </script>
+</body>
+</html>

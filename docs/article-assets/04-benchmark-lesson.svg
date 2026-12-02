@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">How Real Tests Shape a Harness</title>
+  <desc id="desc">Three-step story from 10 real coding tasks with 339 tool actions: Assumption (built a second command tool because regular commands forgot their folder), Test Result (once regular commands remembered their folder, the AI picked the extra tool 0 out of 339 times), and Decision (deleted the unused tool to keep choices sharp).</desc>
+  <style>
+    .bg { fill: #FAFAF9; }
+    .kicker { font: 600 12px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; letter-spacing: 0.14em; fill: #71717A; text-transform: uppercase; }
+    .meta { font: 400 13px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #71717A; }
+    .step-neutral { font: 600 11.5px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; letter-spacing: 0.12em; fill: #71717A; text-transform: uppercase; }
+    .step-green { font: 600 11.5px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; letter-spacing: 0.12em; fill: #16A34A; text-transform: uppercase; }
+    .head { font: 700 20px/1.2 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #18181B; }
+    .big-num { font: 700 28px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #18181B; }
+    .big-den { font: 500 18px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #71717A; }
+    .body { font: 400 13.5px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #52525B; }
+    .caption { font: 600 14px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #18181B; }
+    .track { fill: none; stroke: #E4E4E7; stroke-width: 2; stroke-linecap: round; }
+    .flow { fill: none; stroke: #16A34A; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 7 9; animation: dash 2.4s linear infinite; }
+    .arrow { fill: none; stroke: #16A34A; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .pulse { animation: breathe 2.8s ease-in-out infinite; }
+    @keyframes dash {
+      to { stroke-dashoffset: -32; }
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .flow, .pulse { animation: none; opacity: 1; }
+    }
+  </style>
+
+  <rect class="bg" width="960" height="420" rx="12" />
+
+  <!-- Header -->
+  <text x="480" y="52" text-anchor="middle" class="kicker">HOW REAL TESTS SHAPE A HARNESS</text>
+  <text x="480" y="76" text-anchor="middle" class="meta">A real lesson from 10 coding tasks (339 tool actions)</text>
+
+  <!-- Connectors between the 3 steps -->
+  <line class="track" x1="296" y1="138" x2="344" y2="138" />
+  <line class="flow" x1="296" y1="138" x2="344" y2="138" />
+  <polyline class="arrow" points="338,132 344,138 338,144" />
+
+  <line class="track" x1="616" y1="138" x2="664" y2="138" />
+  <line class="flow" x1="616" y1="138" x2="664" y2="138" />
+  <polyline class="arrow" points="658,132 664,138 658,144" />
+
+  <!-- Step 1: Assumption -->
+  <g transform="translate(56, 126)">
+    <rect class="pulse" width="224" height="3" rx="1.5" fill="#A1A1AA" />
+    <text y="28" class="step-neutral">ASSUMPTION</text>
+    <text y="64" class="head">Build a second</text>
+    <text y="88" class="head">command tool</text>
+    <text y="122" class="body">Regular commands forgot</text>
+    <text y="142" class="body">which folder they were in,</text>
+    <text y="162" class="body">so I built a second</text>
+    <text y="182" class="body">command tool beside them.</text>
+  </g>
+
+  <!-- Step 2: Test Result -->
+  <g transform="translate(368, 126)">
+    <rect class="pulse" width="224" height="3" rx="1.5" fill="#52525B" />
+    <text y="28" class="step-neutral">TEST RESULT</text>
+    <text y="68"><tspan class="big-num">0</tspan><tspan class="big-den"> / 339 times</tspan></text>
+    <text y="92" class="meta">the AI picked the extra tool</text>
+    <text y="122" class="body">Once regular commands</text>
+    <text y="142" class="body">remembered their folder,</text>
+    <text y="162" class="body">the AI used them for everything</text>
+    <text y="182" class="body">and ignored the extra tool.</text>
+  </g>
+
+  <!-- Step 3: Decision -->
+  <g transform="translate(680, 126)">
+    <rect class="pulse" width="224" height="3" rx="1.5" fill="#16A34A" />
+    <text y="28" class="step-green">DECISION</text>
+    <text y="64" class="head">Delete the</text>
+    <text y="88" class="head">extra tool</text>
+    <text y="122" class="body">Remove extra options the</text>
+    <text y="142" class="body">AI never picks, and make</text>
+    <text y="162" class="body">the core tools sharper</text>
+    <text y="182" class="body">instead of adding clutter.</text>
+  </g>
+
+  <!-- Bottom takeaway -->
+  <text x="480" y="368" text-anchor="middle" class="caption">Improve the tools the AI already reaches for. Cut the rest.</text>
+</svg>

@@ -60,12 +60,17 @@ pub struct ServerConfig {
     /// Header values are redacted from `Debug` and from every error.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Programmatic key-value environment variables for stdio servers. Not read
+    /// from `.keel/mcp.toml`; values are redacted from `Debug`.
+    #[serde(skip)]
+    pub env_vars: BTreeMap<String, String>,
 }
 
-/// Header values can carry credentials, so `Debug` shows names only.
+/// Header and explicit env values can carry credentials, so `Debug` shows names only.
 impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let header_names = self.headers.keys().map(String::as_str).collect::<Vec<_>>();
+        let env_var_names = self.env_vars.keys().map(String::as_str).collect::<Vec<_>>();
         f.debug_struct("ServerConfig")
             .field("command", &self.command)
             .field("args", &self.args)
@@ -75,6 +80,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("startup_timeout_ms", &self.startup_timeout_ms)
             .field("url", &self.url)
             .field("headers", &header_names)
+            .field("env_vars", &env_var_names)
             .finish()
     }
 }
@@ -669,6 +675,7 @@ secret = "nope"
             startup_timeout_ms: u64::MAX,
             url: None,
             headers: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
         };
         assert_eq!(server.startup_timeout(), MAX_STARTUP_TIMEOUT);
     }

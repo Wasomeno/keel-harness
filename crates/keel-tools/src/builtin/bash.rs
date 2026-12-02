@@ -341,7 +341,7 @@ impl BashTool {
 
         let output = tokio::select! {
             _ = context.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = tokio::time::timeout(timeout, child.wait_with_output()) => {
+            result = tokio::time::timeout(timeout, crate::process::wait_with_output(child)) => {
                 match result {
                     Ok(Ok(output)) => output,
                     Ok(Err(error)) => {

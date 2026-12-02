@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -38,14 +39,23 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
+BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parents[1]
+
 try:  # imported as benchmarks.swebench.run_keel
     from . import llm_relay, test_discovery
+    from .. import keel_credentials
 except ImportError:  # run as a script from benchmarks/swebench/
     import llm_relay
     import test_discovery
 
-BENCH_DIR = Path(__file__).resolve().parent
-REPO_ROOT = BENCH_DIR.parents[1]
+    _cred_spec = importlib.util.spec_from_file_location(
+        "keel_credentials", BENCH_DIR.parent / "keel_credentials.py"
+    )
+    assert _cred_spec is not None and _cred_spec.loader is not None
+    keel_credentials = importlib.util.module_from_spec(_cred_spec)
+    sys.modules[_cred_spec.name] = keel_credentials
+    _cred_spec.loader.exec_module(keel_credentials)
 DEFAULT_BINARY = BENCH_DIR / "bin" / "keel"
 DEFAULT_DATASET = BENCH_DIR / "data" / "swebench.jsonl"
 DEFAULT_OUTPUT_DIR = BENCH_DIR / "runs"
@@ -260,6 +270,7 @@ class Config:
     max_agent_attempts: int = DEFAULT_MAX_AGENT_ATTEMPTS
     allow_network: bool = False
     base_url: str | None = None
+    tool_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -440,6 +451,7 @@ class Docker:
         command: Sequence[str],
         *,
         env: Sequence[tuple[str, str | None]] = (),
+        subprocess_env: Mapping[str, str] | None = None,
         stdin: str | None = None,
         timeout: float | None = None,
         workdir: str | None = None,
@@ -457,6 +469,14 @@ class Docker:
             argv += ["-e", name if value is None else f"{name}={value}"]
         argv.append(container)
         argv += list(command)
+        if subprocess_env:
+            return self.runner.run(
+                argv,
+                stdin=stdin,
+                timeout=timeout,
+                capture_bytes=capture_bytes,
+                env=subprocess_env,
+            )
         return self.runner.run(
             argv, stdin=stdin, timeout=timeout, capture_bytes=capture_bytes
         )
@@ -662,6 +682,7 @@ def keel_chat_argv(
     test_loop: bool = False,
     budget_discipline: bool = False,
     expect_tests: bool = False,
+    tool_mode: str | None = None,
 ) -> list[str]:
     argv = [
         keel,
@@ -677,6 +698,8 @@ def keel_chat_argv(
     ]
     if system:
         argv += ["--system", system]
+    if tool_mode:
+        argv += ["--tool-mode", tool_mode]
     if require_changes:
         argv.append("--require-changes")
     if test_loop:
@@ -697,6 +720,7 @@ def keel_retry_argv(
     test_loop: bool = False,
     budget_discipline: bool = False,
     expect_tests: bool = False,
+    tool_mode: str | None = None,
 ) -> list[str]:
     """Continue the previous session with one finalization retry prompt."""
     argv = [
@@ -713,6 +737,8 @@ def keel_retry_argv(
         str(max_turns),
         "--require-changes",
     ]
+    if tool_mode:
+        argv += ["--tool-mode", tool_mode]
     if test_loop:
         argv.append("--test-loop")
     if budget_discipline:
@@ -880,13 +906,36 @@ def provider_env_names(target: str) -> tuple[str, str]:
     return auth_names[0], base_name
 
 
-def forwarded_env_names(
-    config: Config, *, require: bool, environ: dict[str, str] | None = None
-) -> list[str]:
-    """Names to forward with ``docker exec -e NAME`` (never their values)."""
+def resolve_provider_env(
+    config: Config,
+    *,
+    require: bool,
+    refresh: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve forwarded env names plus any host-store secrets (not for argv).
+
+    Checks host environment variables first, matching ``keel``'s resolver order,
+    then falls back to keel's credential store (refreshing expired OAuth
+    tokens on the host when ``refresh=True``).
+    """
     env = environ if environ is not None else os.environ
     auth_names, base_name = provider_env(config.keel_target)
     provider = config.keel_target.split("/", 1)[0]
+
+    resolved_secrets: dict[str, str] = {}
+    has_env_auth = any(env.get(name) for name in (*auth_names, *config.extra_env))
+    if not has_env_auth and provider != "custom" and auth_names:
+        try:
+            stored = keel_credentials.resolve_stored_credential(
+                provider, environ=env, refresh=refresh
+            )
+        except keel_credentials.CredentialStoreError as error:
+            if require:
+                raise RunnerError(str(error)) from error
+            stored = None
+        if stored:
+            resolved_secrets[auth_names[0]] = stored
 
     if require:
         if provider == "custom":
@@ -894,11 +943,14 @@ def forwarded_env_names(
                 raise RunnerError(
                     f"{base_name} is not set on the host; export the custom endpoint URL"
                 )
-        elif not any(env.get(name) for name in (*auth_names, *config.extra_env)):
+        elif not has_env_auth and not resolved_secrets:
             expected = " or ".join((*auth_names, *config.extra_env))
             raise RunnerError(
                 f"none of {expected} is set on the host for provider "
-                f"{provider!r}; export one before running"
+                f"{provider!r} (and no `{provider}` credential is stored in "
+                "keel's credential store); export one or run "
+                f"`keel auth login {provider}` / `keel auth set {provider}` "
+                "before running"
             )
         for name in config.extra_env:
             if not env.get(name):
@@ -906,8 +958,20 @@ def forwarded_env_names(
 
     names: list[str] = []
     for name in (*auth_names, base_name, *config.extra_env):
-        if name and name not in names and (env.get(name) or not require):
+        if name and name not in names and (
+            env.get(name) or name in resolved_secrets or not require
+        ):
             names.append(name)
+    return names, resolved_secrets
+
+
+def forwarded_env_names(
+    config: Config, *, require: bool, environ: Mapping[str, str] | None = None
+) -> list[str]:
+    """Names to forward with ``docker exec -e NAME`` (never their values)."""
+    names, _ = resolve_provider_env(
+        config, require=require, refresh=False, environ=environ
+    )
     return names
 
 
@@ -1136,20 +1200,23 @@ def cleanup_network(
             )
 
 
-def agent_env_specs(
+def resolve_agent_env(
     config: Config,
     network: NetworkPlan,
     *,
     require: bool = True,
-    environ: dict[str, str] | None = None,
-) -> list[tuple[str, str | None]]:
-    """Environment for the agent's ``docker exec``.
+    refresh: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[list[tuple[str, str | None]], dict[str, str]]:
+    """Return ``(docker_exec_env_specs, subprocess_secret_env)``.
 
-    The credential still travels as a bare name read from the Docker CLI's
-    environment.  The base URL is a literal pointing at the relay, so the agent
-    never inherits a host URL that would bypass the restricted network.
+    Credentials still travel in ``docker exec`` as bare ``-e NAME`` arguments
+    so secret values never enter argv; any credential resolved from keel's
+    host store is returned separately for the Docker CLI's own environment.
     """
-    names = forwarded_env_names(config, require=require, environ=environ)
+    names, subprocess_env = resolve_provider_env(
+        config, require=require, refresh=refresh, environ=environ
+    )
     overrides: dict[str, str] = {}
     if network.base_url:
         _, base_name = provider_env(config.keel_target)
@@ -1157,7 +1224,26 @@ def agent_env_specs(
     elif config.base_url:
         _, base_name = provider_env(config.keel_target)
         overrides[base_name] = config.base_url
-    return env_specs(names, overrides=overrides)
+    return env_specs(names, overrides=overrides), subprocess_env
+
+
+def agent_env_specs(
+    config: Config,
+    network: NetworkPlan,
+    *,
+    require: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> list[tuple[str, str | None]]:
+    """Environment for the agent's ``docker exec``.
+
+    The credential still travels as a bare name read from the Docker CLI's
+    environment.  The base URL is a literal pointing at the relay, so the agent
+    never inherits a host URL that would bypass the restricted network.
+    """
+    specs, _ = resolve_agent_env(
+        config, network, require=require, refresh=False, environ=environ
+    )
+    return specs
 
 
 def env_specs(
@@ -2006,7 +2092,7 @@ def run_instance(
     try:
         image = image_for_instance(instance, config.image_template)
         trace["image"] = image
-        env = agent_env_specs(config, network)
+        env, agent_subprocess_env = resolve_agent_env(config, network)
         ensure_image(docker.runner, image, config.platform)
         created = docker.run_container(
             name, image, network=network.network_name
@@ -2108,8 +2194,16 @@ def run_instance(
             test_loop=True,
             budget_discipline=True,
             expect_tests=discovery_hint is not None,
+            tool_mode=config.tool_mode,
         )
-        agent = run_agent(docker, name, chat, env, config.timeout)
+        agent = run_agent(
+            docker,
+            name,
+            chat,
+            env,
+            config.timeout,
+            subprocess_env=agent_subprocess_env,
+        )
         attempts: list[tuple[list[str], CommandResult]] = [(chat, agent)]
         trace["agent_exit_code"] = agent.returncode
         trace["agent_attempts"] = 1
@@ -2166,8 +2260,17 @@ def run_instance(
                 test_loop=True,
                 budget_discipline=True,
                 expect_tests=discovery_hint is not None,
+                tool_mode=config.tool_mode,
             )
-            result = run_agent(docker, name, retry, env, config.timeout)
+            retry_env, retry_subprocess_env = resolve_agent_env(config, network)
+            result = run_agent(
+                docker,
+                name,
+                retry,
+                retry_env,
+                config.timeout,
+                subprocess_env=retry_subprocess_env,
+            )
             attempts.append((retry, result))
             trace["agent_exit_code"] = result.returncode
             trace["retry_reason"] = retry_reason
@@ -2329,9 +2432,16 @@ def run_agent(
     chat: Sequence[str],
     env: Sequence[tuple[str, str | None]],
     timeout: int,
+    *,
+    subprocess_env: Mapping[str, str] | None = None,
 ) -> CommandResult:
     result = docker.exec(
-        container, chat, env=env, timeout=timeout, workdir=CONTAINER_REPO
+        container,
+        chat,
+        env=env,
+        subprocess_env=subprocess_env,
+        timeout=timeout,
+        workdir=CONTAINER_REPO,
     )
     if result.timed_out:
         # Killing the docker CLI is not enough; stop the container so the
@@ -2540,9 +2650,13 @@ def plan_instance(
         system=TEST_EDIT_WARNING,
         require_changes=True,
         budget_discipline=True,
+        tool_mode=config.tool_mode,
     )
     retry = keel_retry_argv(
-        EMPTY_PATCH_RETRY_PROMPT, config.max_turns, budget_discipline=True
+        EMPTY_PATCH_RETRY_PROMPT,
+        config.max_turns,
+        budget_discipline=True,
+        tool_mode=config.tool_mode,
     )
     worktree = f"/tmp/keel-apply-check-{_slug(instance.instance_id)}"
     index_path = extract_index_path()
@@ -2855,6 +2969,12 @@ def build_parser() -> argparse.ArgumentParser:
             "run is marked contaminated in run.json and the trace"
         ),
     )
+    parser.add_argument(
+        "--tool-mode",
+        choices=("code", "direct"),
+        default=None,
+        help="keel chat tool mode override (`code` or `direct`; default uses keel chat's default `code`)",
+    )
     return parser
 
 
@@ -2908,6 +3028,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         max_agent_attempts=args.max_agent_attempts,
         allow_network=args.allow_network,
         base_url=args.base_url,
+        tool_mode=args.tool_mode,
     )
 
 
@@ -2935,6 +3056,7 @@ def config_record(config: Config) -> dict[str, Any]:
         "max_agent_attempts": config.max_agent_attempts,
         "allow_network": config.allow_network,
         "base_url": config.base_url,
+        "tool_mode": config.tool_mode,
     }
 
 
@@ -3034,7 +3156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.gold_patch:
             check_linux_binary(config.keel_binary)
             # Fail before pulling anything if the provider credential is absent.
-            forwarded_env_names(config, require=True)
+            resolve_provider_env(config, require=True, refresh=True)
 
         run_dir = (config.output_dir / config.run_id).resolve()
         if run_dir.exists() and any(run_dir.iterdir()):

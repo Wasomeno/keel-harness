@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">The Agent Loop</title>
+  <desc id="desc">Four-step cycle showing Prompt, Model Thinks, Run Tools, and Return Results.</desc>
+  <style>
+    .bg { fill: #FAFAF9; }
+    .kicker { font: 600 12px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; letter-spacing: 0.14em; fill: #71717A; text-transform: uppercase; }
+    .label { font: 600 18px/1.2 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #18181B; }
+    .sub { font: 400 13px/1.3 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #71717A; }
+    .caption { font: 500 14px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #52525B; }
+    .track { fill: none; stroke: #E4E4E7; stroke-width: 2; stroke-linecap: round; }
+    .flow { fill: none; stroke: #16A34A; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 8 10; animation: dash 2.4s linear infinite; }
+    .pulse-ring { fill: none; stroke: #16A34A; stroke-width: 1.5; transform-box: fill-box; transform-origin: center; animation: pulse 2.8s ease-in-out infinite; }
+    .icon { fill: none; stroke: #27272A; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .accent { stroke: #16A34A; }
+    .accent-deep { stroke: #15803D; }
+    @keyframes dash {
+      to { stroke-dashoffset: -36; }
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.18; transform: scale(1); }
+      50% { opacity: 0.65; transform: scale(1.12); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .flow, .pulse-ring { animation: none; }
+    }
+  </style>
+
+  <rect class="bg" width="960" height="400" rx="12" />
+
+  <!-- Header -->
+  <text x="480" y="56" text-anchor="middle" class="kicker">THE AGENT LOOP</text>
+
+  <!-- Return arc across top -->
+  <path class="track" d="M 800 156 C 800 92, 370 92, 370 156" />
+  <path class="flow" d="M 800 156 C 800 92, 370 92, 370 156" />
+  <path class="icon accent" d="M 364 148 L 370 156 L 376 148" />
+
+  <!-- Forward connectors -->
+  <line class="track" x1="204" y1="200" x2="324" y2="200" />
+  <line class="flow" x1="204" y1="200" x2="324" y2="200" />
+  <path class="icon accent" d="M 317 194 L 324 200 L 317 206" />
+
+  <line class="track" x1="418" y1="200" x2="538" y2="200" />
+  <line class="flow" x1="418" y1="200" x2="538" y2="200" />
+  <path class="icon accent" d="M 531 194 L 538 200 L 531 206" />
+
+  <line class="track" x1="632" y1="200" x2="752" y2="200" />
+  <line class="flow" x1="632" y1="200" x2="752" y2="200" />
+  <path class="icon accent" d="M 745 194 L 752 200 L 745 206" />
+
+  <!-- Step 1: Your Request -->
+  <g transform="translate(156, 200)">
+    <circle class="pulse-ring" r="34" />
+    <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="28" />
+    <path class="icon accent" d="M -10 -7 H 10 C 11 -7 12 -6 12 -5 V 4 C 12 5 11 6 10 6 H -2 L -8 11 V 6 H -10 C -11 6 -12 5 -12 4 V -5 C -12 -6 -11 -7 -10 -7 Z" />
+    <line class="icon accent" x1="-6" y1="-2" x2="6" y2="-2" />
+    <line class="icon accent" x1="-6" y1="2" x2="2" y2="2" />
+    <text y="62" text-anchor="middle" class="label">Your Request</text>
+    <text y="82" text-anchor="middle" class="sub">Goal &amp; conversation</text>
+  </g>
+
+  <!-- Step 2: AI Decides -->
+  <g transform="translate(370, 200)">
+    <circle class="pulse-ring" r="34" />
+    <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="28" />
+    <path class="icon accent-deep" d="M 0 -11 C 5.5 -11 9.5 -7 9.5 -2 C 9.5 1.5 7.5 4 5.5 6 L 5 9 H -5 L -5.5 6 C -7.5 4 -9.5 1.5 -9.5 -2 C -9.5 -7 -5.5 -11 0 -11 Z" />
+    <line class="icon accent-deep" x1="-3.5" y1="12.5" x2="3.5" y2="12.5" />
+    <text y="62" text-anchor="middle" class="label">AI Decides</text>
+    <text y="82" text-anchor="middle" class="sub">Reply or ask for a tool</text>
+  </g>
+
+  <!-- Step 3: Run Tools -->
+  <g transform="translate(585, 200)">
+    <circle class="pulse-ring" r="34" />
+    <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="28" />
+    <rect class="icon" x="-12" y="-9" width="24" height="18" rx="3" />
+    <polyline class="icon accent" points="-7,-3 -3,0 -7,3" />
+    <line class="icon" x1="0" y1="3" x2="7" y2="3" />
+    <text y="62" text-anchor="middle" class="label">Run Tools</text>
+    <text y="82" text-anchor="middle" class="sub">Read files, edit, run</text>
+  </g>
+
+  <!-- Step 4: Send Results Back -->
+  <g transform="translate(800, 200)">
+    <circle class="pulse-ring" r="34" />
+    <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="28" />
+    <path class="icon accent-deep" d="M 8 -5 A 10 10 0 1 0 10 3" />
+    <polyline class="icon accent-deep" points="4,-5 9,-5 9,-10" />
+    <text y="62" text-anchor="middle" class="label">Send Results</text>
+    <text y="82" text-anchor="middle" class="sub">Hand output back to AI</text>
+  </g>
+
+  <!-- Bottom caption -->
+  <text x="480" y="346" text-anchor="middle" class="caption">An AI model predicts text. The harness runs the loop.</text>
+</svg>

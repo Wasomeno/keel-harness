@@ -20,6 +20,7 @@ fn server_config(mode: &str, marker: Option<&str>) -> ServerConfig {
         startup_timeout_ms: 5_000,
         url: None,
         headers: BTreeMap::new(),
+        env_vars: BTreeMap::new(),
     }
 }
 

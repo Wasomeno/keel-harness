@@ -137,6 +137,23 @@ system prompt and keeps the exact text so that turning the mode off removes it;
 a resumed session gets one `[plan mode]` notice instead. `--plan` cannot be
 combined with `--require-changes`.
 
+Code mode (`--tool-mode code` / `KEEL_TOOL_MODE=code`) is the default tool
+interface for new `keel chat` sessions; pass `--tool-mode direct` (or set
+`KEEL_TOOL_MODE=direct`) to advertise every workspace tool directly instead.
+In code mode, the model calls `script` with bounded synchronous JavaScript
+(`boa_engine`) to compose workspace inspection, edits (`write`, `edit`,
+`apply_patch`), `bash`, `jobs`, web tools, and MCP tools via `tool(name, args)`
+and `batch([...])` without putting intermediate tool outputs into model
+history, and uses `script_tools` to inspect full JSON schemas on demand.
+`view_image`, `skill`, and `agent` stay native top-level tools. Every child
+action inside `script` still passes through normal permission, hook, sandbox,
+plan-mode, test-loop, budget-discipline, and compaction working-memory checks.
+`--resume` restores the mode recorded in the session header (defaulting legacy
+headers without a recorded mode to `direct`), unless `--tool-mode` or
+`KEEL_TOOL_MODE` overrides it for that run. Library callers default to
+`ToolMode::Direct` in `Harness::new` and can opt in with
+`Harness::with_tool_mode(ToolMode::CodeV1)`.
+
 On a terminal it paints a small activity line on stderr after a short quiet spell
 (for example `- waiting for model (3s)` or `- running bash (1s)`) and clears it
 before any real output; the line never appears when stderr is redirected, so

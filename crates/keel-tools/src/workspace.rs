@@ -8,10 +8,9 @@
 //! Landlock-confined when the host sets the sandbox flag. On non-Unix, the
 //! canonicalizing fallback is used.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
-use std::fs::File;
-#[cfg(not(unix))]
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -31,19 +30,21 @@ pub struct Workspace {
     root: PathBuf,
     #[cfg(unix)]
     root_dir: Arc<OwnedFd>,
+    allow_external: bool,
 }
 
 impl std::fmt::Debug for Workspace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Workspace")
             .field("root", &self.root)
+            .field("allow_external", &self.allow_external)
             .finish()
     }
 }
 
 impl PartialEq for Workspace {
     fn eq(&self, other: &Self) -> bool {
-        self.root == other.root
+        self.root == other.root && self.allow_external == other.allow_external
     }
 }
 
@@ -58,6 +59,16 @@ enum OpenMode {
 
 impl Workspace {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, ToolError> {
+        Self::open_with_mode(root, false)
+    }
+
+    /// Open a workspace anchored at `root` for relative paths while allowing
+    /// explicit external paths (and `~/` home paths) across file and search tools.
+    pub fn open_unscoped(root: impl AsRef<Path>) -> Result<Self, ToolError> {
+        Self::open_with_mode(root, true)
+    }
+
+    fn open_with_mode(root: impl AsRef<Path>, allow_external: bool) -> Result<Self, ToolError> {
         let requested = root.as_ref();
         let root = std::fs::canonicalize(requested).map_err(|error| {
             ToolError::Io(format!(
@@ -77,6 +88,7 @@ impl Workspace {
             root,
             #[cfg(unix)]
             root_dir,
+            allow_external,
         })
     }
 
@@ -84,19 +96,19 @@ impl Workspace {
         &self.root
     }
 
+    pub fn allow_external(&self) -> bool {
+        self.allow_external
+    }
+
     pub fn relative(&self, path: &Path) -> String {
         slash_path(path.strip_prefix(&self.root).unwrap_or(path))
     }
 
-    /// The workspace-relative spelling of a requested path, for messages.
+    /// The workspace-relative spelling of a requested path (or the normalized
+    /// external path when `allow_external` permits paths outside the root).
     pub fn display_path(&self, requested: &str) -> String {
         let requested = requested.trim();
-        let path = Path::new(requested);
-        let joined = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
+        let joined = self.joined_path(requested);
         let normalized = normalize(&joined);
         let relative = normalized.strip_prefix(&self.root).unwrap_or(&normalized);
         if relative.as_os_str().is_empty() {
@@ -106,52 +118,29 @@ impl Workspace {
         }
     }
 
-    /// Open an existing file without following symlinks on Unix.
+    /// Open an existing file without following symlinks inside the workspace on Unix.
     pub fn open_existing(&self, requested: &str) -> Result<File, ToolError> {
         #[cfg(unix)]
         {
-            self.open_relative(requested, OpenMode::Read)
-        }
-        #[cfg(not(unix))]
-        {
-            let path = self.resolve_existing(requested)?;
-            if path.is_dir() {
-                return Err(ToolError::Message(directory_message(
-                    requested,
-                    OpenMode::Read,
-                )));
+            if !self.is_external_request(requested)? {
+                return self.open_relative(requested, OpenMode::Read);
             }
-            File::open(&path).map_err(|error| {
-                ToolError::Io(format!(
-                    "could not open `{requested}`: {error}; check that it is a readable file"
-                ))
-            })
         }
+        let path = self.resolve_existing(requested)?;
+        open_resolved_file(&path, requested, OpenMode::Read)
     }
 
     /// Open an existing file read-only for `edit`, with editing-specific
-    /// errors and without following symlinks on Unix.
+    /// errors and without following symlinks inside the workspace on Unix.
     pub fn open_for_edit(&self, requested: &str) -> Result<File, ToolError> {
         #[cfg(unix)]
         {
-            self.open_relative(requested, OpenMode::Edit)
-        }
-        #[cfg(not(unix))]
-        {
-            let path = self.resolve_existing_as(requested, OpenMode::Edit)?;
-            if path.is_dir() {
-                return Err(ToolError::Message(directory_message(
-                    requested,
-                    OpenMode::Edit,
-                )));
+            if !self.is_external_request(requested)? {
+                return self.open_relative(requested, OpenMode::Edit);
             }
-            OpenOptions::new().read(true).open(&path).map_err(|error| {
-                ToolError::Io(format!(
-                    "could not open `{requested}` for editing: {error}; check that it is a \
-                     regular file and that you can write it"
-                ))
-            })
         }
+        let path = self.resolve_existing_as(requested, OpenMode::Edit)?;
+        open_resolved_file(&path, requested, OpenMode::Edit)
     }
 
     /// Create or replace a file, creating missing parent directories.
@@ -198,24 +187,23 @@ impl Workspace {
         self.candidate(requested).map(|_| ())
     }
 
-    /// Remove a regular file without following a symlink on Unix.
+    /// Remove a regular file without following a symlink inside the workspace on Unix.
     ///
     /// `apply_patch` uses this only to roll back a file it created when a
     /// later write fails. On Unix the parent is opened descriptor-relative, so
-    /// a swapped symlink is unlinked rather than its target.
+    /// a swapped symlink inside the workspace is unlinked rather than its target.
     pub fn remove_file(&self, requested: &str) -> Result<(), ToolError> {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, unlinkat};
             use rustix::io::Errno;
 
-            let components = self.components(requested)?;
-            if components.is_empty() {
+            let Some((directory, target)) = self.open_target_parent(requested, OpenMode::Edit)?
+            else {
                 return Err(ToolError::Message(
                     "refusing to remove the workspace root".to_owned(),
                 ));
-            }
-            let (directory, target) = self.open_parent(requested, &components, OpenMode::Edit)?;
+            };
             unlinkat(&directory, &target, AtFlags::empty()).map_err(|error| match error {
                 Errno::NOENT => ToolError::NotFound {
                     path: requested.to_owned(),
@@ -370,6 +358,26 @@ impl Workspace {
         }
     }
 
+    fn joined_path(&self, requested: &str) -> PathBuf {
+        let expanded = if self.allow_external {
+            expand_tilde(requested.trim())
+        } else {
+            Cow::Borrowed(requested.trim())
+        };
+        let path = Path::new(expanded.as_ref());
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        }
+    }
+
+    #[cfg(unix)]
+    fn is_external_request(&self, requested: &str) -> Result<bool, ToolError> {
+        let normalized = self.candidate(requested)?;
+        Ok(!normalized.starts_with(&self.root))
+    }
+
     fn candidate(&self, requested: &str) -> Result<PathBuf, ToolError> {
         let requested = requested.trim();
         if requested.is_empty() {
@@ -377,12 +385,7 @@ impl Workspace {
                 "`path` must not be empty; pass a workspace-relative path".to_owned(),
             ));
         }
-        let path = Path::new(requested);
-        let joined = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        };
+        let joined = self.joined_path(requested);
         let normalized = normalize(&joined);
         // Reject a lexical escape before touching the filesystem; canonical
         // checks below still catch symlinked parents.
@@ -391,7 +394,7 @@ impl Workspace {
     }
 
     fn check(&self, canonical: &Path, requested: &str) -> Result<(), ToolError> {
-        if canonical.starts_with(&self.root) {
+        if self.allow_external || canonical.starts_with(&self.root) {
             Ok(())
         } else {
             Err(ToolError::OutsideWorkspace {
@@ -402,21 +405,86 @@ impl Workspace {
     }
 
     #[cfg(unix)]
-    fn components(&self, requested: &str) -> Result<Vec<std::ffi::OsString>, ToolError> {
-        let requested = requested.trim();
-        if requested.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "`path` must not be empty; pass a workspace-relative path".to_owned(),
-            ));
+    fn open_target_parent(
+        &self,
+        requested: &str,
+        mode: OpenMode,
+    ) -> Result<Option<(OwnedFd, OsString)>, ToolError> {
+        let normalized = self.candidate(requested)?;
+        if let Ok(relative) = normalized.strip_prefix(&self.root) {
+            let components: Vec<OsString> = relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(name) => Some(name.to_os_string()),
+                    _ => None,
+                })
+                .collect();
+            if components.is_empty() {
+                return Ok(None);
+            }
+            return self.open_parent(requested, &components, mode).map(Some);
         }
-        let path = Path::new(requested);
-        let joined = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
+        self.open_external_parent(requested, &normalized, mode)
+            .map(Some)
+    }
+
+    #[cfg(unix)]
+    fn open_external_parent(
+        &self,
+        requested: &str,
+        normalized: &Path,
+        mode: OpenMode,
+    ) -> Result<(OwnedFd, OsString), ToolError> {
+        let Some(target) = normalized.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return Err(ToolError::Message(format!(
+                "`{}` is not a file; pass a file path",
+                requested.trim()
+            )));
         };
-        let normalized = normalize(&joined);
-        self.check(&normalized, requested)?;
+        let Some(parent) = normalized.parent() else {
+            return Err(ToolError::Message(format!(
+                "`{}` is not a file; pass a file path",
+                requested.trim()
+            )));
+        };
+        if mode == OpenMode::Write {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ToolError::Io(format!(
+                    "could not create parent directory `{}` for `{requested}`: {error}; \
+                     check permissions, or write to a path whose parent already exists",
+                    parent.display()
+                ))
+            })?;
+        }
+        let canon_parent = match std::fs::canonicalize(parent) {
+            Ok(path) => path,
+            Err(error) if missing_component(&error) => {
+                return Err(ToolError::NotFound {
+                    path: requested.to_owned(),
+                    root: self.root.display().to_string(),
+                });
+            }
+            Err(error) => {
+                return Err(ToolError::Io(format!(
+                    "could not resolve parent directory `{}` for `{requested}`: {error}",
+                    parent.display()
+                )));
+            }
+        };
+        if !canon_parent.is_dir() {
+            return Err(ToolError::Message(not_a_directory_message(
+                &canon_parent.display().to_string(),
+                requested,
+                mode,
+            )));
+        }
+        let directory = open_root(&canon_parent)?;
+        Ok((directory, target))
+    }
+
+    #[cfg(unix)]
+    fn components(&self, requested: &str) -> Result<Vec<std::ffi::OsString>, ToolError> {
+        let normalized = self.candidate(requested)?;
         let relative =
             normalized
                 .strip_prefix(&self.root)
@@ -550,14 +618,12 @@ impl Workspace {
         use rustix::io::Errno;
 
         let editing = mode == OpenMode::Edit;
-        let components = self.components(requested)?;
-        if components.is_empty() {
+        let Some((directory, target)) = self.open_target_parent(requested, mode)? else {
             return Err(ToolError::Message(format!(
                 "`{}` is the workspace root, not a file; pass a file path",
                 requested.trim()
             )));
-        }
-        let (directory, target) = self.open_parent(requested, &components, mode)?;
+        };
 
         // Refuse a target this process cannot write before creating anything.
         // O_NOFOLLOW keeps a symlink at the final component a refusal instead
@@ -969,6 +1035,56 @@ pub(crate) fn slash_path(path: &Path) -> String {
     }
 }
 
+fn open_resolved_file(path: &Path, requested: &str, mode: OpenMode) -> Result<File, ToolError> {
+    if path.is_dir() {
+        return Err(ToolError::Message(directory_message(requested, mode)));
+    }
+    match mode {
+        OpenMode::Read => File::open(path).map_err(|error| {
+            ToolError::Io(format!(
+                "could not open `{requested}`: {error}; check that it is a readable file"
+            ))
+        }),
+        OpenMode::Edit | OpenMode::Write => {
+            OpenOptions::new().read(true).open(path).map_err(|error| {
+                ToolError::Io(format!(
+                    "could not open `{requested}` for editing: {error}; check that it is a \
+                     regular file and that you can write it"
+                ))
+            })
+        }
+    }
+}
+
+pub fn expand_tilde(raw: &str) -> Cow<'_, str> {
+    if raw != "~" && !raw.starts_with("~/") && !(cfg!(windows) && raw.starts_with("~\\")) {
+        return Cow::Borrowed(raw);
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
+    let Some(home) = home else {
+        return Cow::Borrowed(raw);
+    };
+    let rest = &raw[1..];
+    if rest.is_empty() {
+        Cow::Owned(PathBuf::from(home).to_string_lossy().into_owned())
+    } else {
+        let mut out = PathBuf::from(home);
+        out.push(rest.trim_start_matches(['/', '\\']));
+        Cow::Owned(out.to_string_lossy().into_owned())
+    }
+}
+
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -1282,5 +1398,71 @@ mod tests {
         pending.armed = false;
         drop(pending);
         assert!(root.path().join(&name).exists());
+    }
+
+    #[test]
+    fn unscoped_workspace_allows_external_read_write_edit_and_remove() {
+        use std::io::Read as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open_unscoped(scratch.path()).unwrap();
+
+        // Relative paths stay anchored to `scratch`.
+        workspace.write_file("note.txt", b"scratch").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("note.txt")).unwrap(),
+            "scratch"
+        );
+
+        // Explicit external paths can be written, read, edited, resolved, and removed.
+        let external = outside.path().join("nested").join("code.rs");
+        let external_str = external.to_str().unwrap();
+        workspace.validate_path(external_str).unwrap();
+        workspace.write_file(external_str, b"fn main() {}\n").unwrap();
+
+        let mut buf = String::new();
+        workspace
+            .open_existing(external_str)
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+        assert_eq!(buf, "fn main() {}\n");
+
+        workspace
+            .edit_file(external_str, b"fn main() { println!(\"hi\"); }\n")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&external).unwrap(),
+            "fn main() { println!(\"hi\"); }\n"
+        );
+
+        let dir_str = outside.path().to_str().unwrap();
+        assert_eq!(
+            workspace.resolve_dir(Some(dir_str)).unwrap(),
+            std::fs::canonicalize(outside.path()).unwrap()
+        );
+        assert_eq!(
+            workspace.resolve_dir(None).unwrap(),
+            std::fs::canonicalize(scratch.path()).unwrap()
+        );
+
+        workspace.remove_file(external_str).unwrap();
+        assert!(!external.exists());
+    }
+
+    #[test]
+    fn expand_tilde_resolves_home_prefix() {
+        let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+            return;
+        };
+        let home_path = PathBuf::from(home);
+        assert_eq!(expand_tilde("~").as_ref(), home_path.to_string_lossy());
+        assert_eq!(
+            expand_tilde("~/Codes/keel").as_ref(),
+            home_path.join("Codes/keel").to_string_lossy()
+        );
+        assert_eq!(expand_tilde("relative/path").as_ref(), "relative/path");
+        assert_eq!(expand_tilde("~other/file").as_ref(), "~other/file");
     }
 }

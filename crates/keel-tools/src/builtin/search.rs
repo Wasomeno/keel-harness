@@ -167,7 +167,7 @@ async fn search(arguments: Value, context: &ToolContext) -> Result<String, ToolE
 
     let output = tokio::select! {
         _ = context.cancel.cancelled() => return Err(ToolError::Cancelled),
-        result = tokio::time::timeout(context.limits.timeout, child.wait_with_output()) => {
+        result = tokio::time::timeout(context.limits.timeout, crate::process::wait_with_output(child)) => {
             match result {
                 Ok(Ok(output)) => output,
                 Ok(Err(error)) => {

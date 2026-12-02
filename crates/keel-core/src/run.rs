@@ -12,6 +12,7 @@
 //! 2. A cancellation stops the loop; it does not leave a half-written
 //!    transcript. The remaining calls get explicit cancelled results.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,17 +25,22 @@ use keel_llm_types::{
     Usage,
 };
 use keel_tools::{
-    ImageAttachment, PermissionDecision, PermissionGate, SessionState, ToolContext, ToolLimits,
-    ToolOutcome, ToolRegistry, Workspace, truncate_output,
+    ImageAttachment, PermissionDecision, PermissionGate, SessionState, Tool, ToolContext,
+    ToolLimits, ToolOutcome, ToolRegistry, Workspace, truncate_output,
 };
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{BudgetConfig, BudgetState, PrematureReason, ProgressCounters, StallSignal};
+use crate::code_mode::{self, ScriptToolRecord, ToolMode};
 use crate::compact::CompactionReason;
 use crate::hooks::{HookConfig, ToolHook};
 use crate::prompt::{PLAN_MODE_OFF_NOTICE, SYSTEM_PROMPT_SEPARATOR, plan_mode_prompt};
 use crate::session::Session;
 use crate::skills::SkillCatalog;
+use crate::subagent::{
+    AGENT_TOOL_NAME, AgentTool, ParentSnapshot, SubagentConfig, SubagentEvent, SubagentRuntime,
+};
 use crate::test_loop::{
     TestOutcome, TestStatus, parse_test_output, test_command, verification_prompt,
 };
@@ -44,6 +50,9 @@ use crate::working_memory::MemoryStats;
 pub struct Harness {
     session: Session,
     tools: Arc<ToolRegistry>,
+    /// Original registry passed at construction (before registering `agent`),
+    /// kept so child subagents inherit only the parent's real tools.
+    base_tools: Arc<ToolRegistry>,
     permissions: PermissionGate,
     workspace: Workspace,
     limits: ToolLimits,
@@ -63,6 +72,11 @@ pub struct Harness {
     /// Name and description listings injected once, on the first run.
     skills: SkillCatalog,
     skills_injected: bool,
+    /// Optional subagent runtime attached via [`Harness::with_subagents`].
+    subagents: Option<Arc<SubagentRuntime>>,
+    /// Receiver for live subagent lifecycle events (root harness only).
+    subagent_rx: Option<mpsc::UnboundedReceiver<SubagentEvent>>,
+    subagents_injected: bool,
     /// Workspace command hooks. Empty means the loop never spawns a hook.
     hooks: HookConfig,
     hook_session_id: String,
@@ -73,14 +87,20 @@ pub struct Harness {
     /// Full tool list configured at construction, kept so toggling plan mode
     /// off restores the original selection.
     configured_tools: Vec<ToolSpec>,
+    tool_mode: ToolMode,
+    /// Additional tool names the host keeps as native top-level tools in
+    /// `ToolMode::CodeV1` (for example chat-card UI tools).
+    native_tools: BTreeSet<String>,
     /// Plan mode. When enabled, only `Tool::allowed_in_plan_mode` tools are
     /// advertised and disallowed calls are refused before permissions or hooks.
     plan_mode: bool,
     /// Last plan-mode state announced to the model, so toggling mid-session
     /// emits a single transition notice without duplicating instructions.
     plan_mode_announced: Option<bool>,
+    /// Optional host override for the prompt injected while plan mode is on.
+    plan_mode_prompt_override: Option<String>,
     /// The plan-mode prompt appended to `session.system` at startup, if any.
-    plan_prompt_in_system: Option<&'static str>,
+    plan_prompt_in_system: Option<String>,
 }
 
 #[derive(Debug)]
@@ -97,12 +117,16 @@ pub enum RunEvent<'a> {
         call_id: &'a str,
         name: &'a str,
         summary: &'a str,
+        arguments: &'a str,
     },
     ToolFinished {
         call_id: &'a str,
         name: &'a str,
         is_error: bool,
         preview: &'a str,
+        output: &'a str,
+        images: &'a [ImageAttachment],
+        duration_ms: Option<u64>,
     },
     TurnFinished {
         turn: usize,
@@ -141,6 +165,8 @@ pub enum RunEvent<'a> {
         last_failed: bool,
         failing_tests: usize,
     },
+    /// Live progress event emitted by an active child subagent.
+    Subagent(&'a SubagentEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +219,10 @@ pub struct RunOutcome {
     /// session keeps its summary usage for
     /// [`Session::take_compaction_usage`](crate::Session::take_compaction_usage).
     pub compaction_usage: Usage,
+    /// Aggregated usage reported by child subagents spawned during this run
+    /// (including any child compactions). Kept separate from `usage` so child
+    /// turns never skew the parent's context-window compaction trigger.
+    pub subagent_usage: Usage,
     pub stop: RunStop,
     /// The one-sentence diagnosis for a stall or premature finish: the signal,
     /// what was last observed, and the cheapest next step. `None` for an
@@ -228,9 +258,11 @@ impl Harness {
             session.tools = tools.specs();
         }
         let configured_tools = session.tools.clone();
+        let base_tools = Arc::clone(&tools);
         Self {
             session,
             tools,
+            base_tools,
             // Safe default: a library embedder must opt into tool execution.
             permissions: PermissionGate::DenyAll,
             workspace,
@@ -244,14 +276,20 @@ impl Harness {
             session_state: None,
             skills: SkillCatalog::empty(),
             skills_injected: false,
+            subagents: None,
+            subagent_rx: None,
+            subagents_injected: false,
             hooks: HookConfig::empty(),
             hook_session_id: "keel".to_owned(),
             hook_source: "startup".to_owned(),
             session_hooks_started: false,
             sandbox: false,
             configured_tools,
+            tool_mode: ToolMode::Direct,
+            native_tools: BTreeSet::new(),
             plan_mode: false,
             plan_mode_announced: None,
+            plan_mode_prompt_override: None,
             plan_prompt_in_system: None,
         }
     }
@@ -261,6 +299,56 @@ impl Harness {
     pub fn with_skills(mut self, skills: SkillCatalog) -> Self {
         self.skills = skills;
         self
+    }
+
+    /// Enables orchestrator-worker subagent delegation via the `agent` tool.
+    ///
+    /// Builder call order does not matter: the harness synchronizes its
+    /// permissions, sandbox, plan mode, hooks, skills, deadline, and route into
+    /// the subagent runtime before each run and on plan-mode toggles.
+    pub fn with_subagents(mut self, config: SubagentConfig) -> Self {
+        let (runtime, rx) = SubagentRuntime::new_root(config);
+        self.subagent_rx = Some(rx);
+        self.attach_subagent_runtime(runtime);
+        self
+    }
+
+    pub(crate) fn with_nested_subagent_runtime(mut self, runtime: Arc<SubagentRuntime>) -> Self {
+        self.attach_subagent_runtime(runtime);
+        self
+    }
+
+    /// Current subagent nesting depth (`0` for a root harness).
+    pub fn subagent_depth(&self) -> usize {
+        self.subagents.as_ref().map_or(0, |rt| rt.depth())
+    }
+
+    /// Drains any accumulated child subagent usage not yet returned in a
+    /// [`RunOutcome`] (for example, after a run failed with `Err`).
+    pub fn take_subagent_usage(&self) -> Usage {
+        self.subagents
+            .as_ref()
+            .map_or_else(Usage::default, |rt| rt.take_usage())
+    }
+
+    fn attach_subagent_runtime(&mut self, runtime: Arc<SubagentRuntime>) {
+        if runtime.can_spawn() {
+            let agent_tool = AgentTool::new(Arc::clone(&runtime), runtime.catalog().clone());
+            let spec = agent_tool.spec();
+            let mut merged = self.base_tools.filter(|_, _| true);
+            merged.register(agent_tool);
+            self.tools = Arc::new(merged);
+            if !self
+                .configured_tools
+                .iter()
+                .any(|existing| existing.name == AGENT_TOOL_NAME)
+            {
+                self.configured_tools.push(spec);
+                self.configured_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            self.sync_advertised_tools();
+        }
+        self.subagents = Some(runtime);
     }
 
     /// Command hooks loaded from the workspace. An empty config changes nothing.
@@ -302,10 +390,43 @@ impl Harness {
         self
     }
 
+    /// Selects the model-facing tool interface without widening tool permissions.
+    pub fn with_tool_mode(mut self, mode: ToolMode) -> Self {
+        self.tool_mode = mode;
+        self.sync_advertised_tools();
+        self.sync_subagent_snapshot();
+        self
+    }
+
+    /// Keeps the named tools as native top-level tools in `ToolMode::CodeV1`
+    /// instead of folding them into `script`.
+    pub fn with_native_tools<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.native_tools = names.into_iter().map(Into::into).collect();
+        self.sync_advertised_tools();
+        self
+    }
+
+    /// Overrides the prompt injected while plan mode is active.
+    ///
+    /// Hosts with custom plan-mode UX (such as structured plan cards) can pass
+    /// their own instructions here so the model receives one unified plan-mode
+    /// prompt while the harness still owns tool filtering and call gating.
+    pub fn with_plan_mode_prompt(mut self, prompt: impl Into<String>) -> Self {
+        let prompt = prompt.into();
+        let trimmed = prompt.trim();
+        self.plan_mode_prompt_override = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
     /// Toggles read-only plan mode between turns.
     pub fn set_plan_mode(&mut self, enabled: bool) {
         self.plan_mode = enabled;
         self.sync_advertised_tools();
+        self.sync_subagent_snapshot();
     }
 
     pub fn plan_mode(&self) -> bool {
@@ -318,6 +439,11 @@ impl Harness {
     pub fn with_session_state(mut self, state: Arc<dyn SessionState>) -> Self {
         self.session_state = Some(state);
         self
+    }
+
+    /// Attaches durable tool state in place after construction.
+    pub fn set_session_state(&mut self, state: Arc<dyn SessionState>) {
+        self.session_state = Some(state);
     }
 
     /// Policy for replaying a turn that failed after output arrived. Pre-stream
@@ -416,15 +542,26 @@ impl Harness {
         self.budget.reset();
         let mut usage = Usage::default();
         let mut compaction_usage = Usage::default();
+        let mut subagent_usage = Usage::default();
         let mut last: Option<Message> = None;
 
         if self.cancel.is_cancelled() {
-            return Ok(self.outcome(0, usage, compaction_usage, RunStop::Cancelled, None, last));
+            return Ok(self.outcome(
+                0,
+                usage,
+                compaction_usage,
+                subagent_usage,
+                RunStop::Cancelled,
+                None,
+                last,
+            ));
         }
 
         self.inject_skills();
+        self.inject_subagents();
         self.session_start_hooks().await;
         self.sync_plan_mode();
+        self.sync_subagent_snapshot();
 
         let mut next_input = Some(input.to_owned());
 
@@ -434,6 +571,7 @@ impl Harness {
                     turn - 1,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::Cancelled,
                     None,
                     last,
@@ -444,6 +582,7 @@ impl Harness {
                     turn - 1,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::TaskTimeout,
                     Some(
                         "the task wall-clock deadline passed before the next model turn; \
@@ -488,6 +627,7 @@ impl Harness {
                                 turn - 1,
                                 usage,
                                 compaction_usage,
+                                subagent_usage,
                                 RunStop::Cancelled,
                                 None,
                                 last,
@@ -497,6 +637,9 @@ impl Harness {
                         // Put it back so a budgeting caller can still drain and
                         // charge it after the error.
                         self.session.restore_compaction_usage(compaction_usage);
+                        if let Some(rt) = &self.subagents {
+                            rt.restore_usage(subagent_usage);
+                        }
                         return Err(error);
                     }
                 };
@@ -521,6 +664,7 @@ impl Harness {
                                 turn,
                                 usage,
                                 compaction_usage,
+                                subagent_usage,
                                 RunStop::Cancelled,
                                 None,
                                 Some(outcome.message),
@@ -548,6 +692,7 @@ impl Harness {
                     turn,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::Cancelled,
                     None,
                     last,
@@ -560,6 +705,7 @@ impl Harness {
                     turn,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::Failed,
                     None,
                     last,
@@ -591,6 +737,7 @@ impl Harness {
                         turn,
                         usage,
                         compaction_usage,
+                        subagent_usage,
                         stop,
                         Some(detail),
                         last,
@@ -600,6 +747,7 @@ impl Harness {
                     turn,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::EndTurn,
                     None,
                     last,
@@ -622,15 +770,23 @@ impl Harness {
                     break;
                 }
 
-                let end = if self.is_parallel_safe(&calls[index]) {
-                    let mut end = index + 1;
-                    while end < calls.len() && self.is_parallel_safe(&calls[end]) {
-                        end += 1;
-                    }
-                    end
-                } else {
-                    index + 1
-                };
+                if self.tool_mode == ToolMode::CodeV1
+                    && matches!(
+                        calls[index].name.as_str(),
+                        code_mode::SCRIPT | code_mode::CATALOG
+                    )
+                {
+                    results.push(
+                        self.run_code_call(&calls[index], &mut image_messages, &mut on_event)
+                            .await,
+                    );
+                    index += 1;
+                    // The next iteration supplies cancelled results for pending calls.
+                    cancelled = self.cancel.is_cancelled();
+                    continue;
+                }
+
+                let end = self.parallel_batch_end(&calls, index);
 
                 let mut batch = Vec::with_capacity(end - index);
                 let mut stopped = false;
@@ -642,7 +798,13 @@ impl Harness {
                     batch.push(self.prepare(call, &mut on_event).await);
                 }
 
-                run_batch(&mut batch).await;
+                run_batch_with_events(&mut batch, &mut self.subagent_rx, &mut on_event).await;
+                if let Some(rt) = &self.subagents {
+                    for record in rt.take_records() {
+                        self.session.note_subagent(&record);
+                    }
+                    subagent_usage += rt.take_usage();
+                }
 
                 for prepared in batch {
                     let (part, images) = self.finish(prepared, &mut on_event);
@@ -681,6 +843,7 @@ impl Harness {
                     turn,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::Cancelled,
                     None,
                     last,
@@ -697,6 +860,7 @@ impl Harness {
                     turn,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::TaskTimeout,
                     Some(
                         "the task wall-clock deadline passed after the turn's tools \
@@ -717,6 +881,7 @@ impl Harness {
                     turn,
                     usage,
                     compaction_usage,
+                    subagent_usage,
                     RunStop::Stalled(detail.signal),
                     Some(message),
                     last,
@@ -735,17 +900,20 @@ impl Harness {
             self.max_turns,
             usage,
             compaction_usage,
+            subagent_usage,
             RunStop::MaxTurns,
             None,
             last,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn outcome(
         &self,
         turns: usize,
         usage: Usage,
         compaction_usage: Usage,
+        subagent_usage: Usage,
         stop: RunStop,
         stop_detail: Option<String>,
         last: Option<Message>,
@@ -754,6 +922,7 @@ impl Harness {
             turns,
             usage,
             compaction_usage,
+            subagent_usage,
             stop,
             stop_detail,
             progress: self.budget.counters().clone(),
@@ -829,6 +998,55 @@ impl Harness {
         }
     }
 
+    /// Appends the subagent catalog listing once when subagent spawning is active.
+    fn inject_subagents(&mut self) {
+        if self.subagents_injected {
+            return;
+        }
+        self.subagents_injected = true;
+        let Some(runtime) = &self.subagents else {
+            return;
+        };
+        if !runtime.can_spawn() {
+            return;
+        }
+        if let Some(listing) = runtime.catalog().listing(self.plan_mode) {
+            self.session.append_system(&listing);
+        }
+    }
+
+    /// Snapshots current parent settings into the subagent runtime so child
+    /// harnesses always inherit up-to-date permissions, sandbox, and plan mode.
+    fn sync_subagent_snapshot(&self) {
+        let Some(runtime) = &self.subagents else {
+            return;
+        };
+        runtime.sync_parent(ParentSnapshot {
+            route: self.session.route.clone(),
+            client: self.session.client.clone(),
+            retry: self.retry.clone(),
+            cache: self.session.cache.clone(),
+            max_output_tokens: self.session.max_output_tokens,
+            temperature: self.session.temperature,
+            reasoning: self.session.reasoning,
+            base_tools: Arc::clone(&self.base_tools),
+            configured_tool_names: self
+                .configured_tools
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect(),
+            permissions: self.permissions.clone(),
+            workspace: self.workspace.clone(),
+            limits: self.limits.clone(),
+            skills: self.skills.clone(),
+            hooks: self.hooks.clone(),
+            hook_session_id: self.hook_session_id.clone(),
+            sandbox: self.sandbox,
+            plan_mode: self.plan_mode,
+            tool_mode: self.tool_mode,
+        });
+    }
+
     /// Runs `SessionStart` hooks once. Their stdout is extra system text. A
     /// failing hook does not stop the session; the error is part of that text.
     async fn session_start_hooks(&mut self) {
@@ -866,18 +1084,63 @@ impl Harness {
         } else {
             self.session.tools = self.configured_tools.clone();
         }
+        if self.tool_mode == ToolMode::CodeV1 {
+            let script_tools = self.script_tools();
+            self.session.tools.retain(|spec| {
+                !matches!(spec.name.as_str(), code_mode::SCRIPT | code_mode::CATALOG)
+                    && !script_tools.iter().any(|tool| tool.name == spec.name)
+            });
+            if !script_tools.is_empty() {
+                self.session.tools.extend(code_mode::specs(&script_tools));
+            }
+        }
+    }
+
+    fn stays_native(&self, name: &str) -> bool {
+        code_mode::stays_native(name) || self.native_tools.contains(name)
+    }
+
+    fn script_tool_in_scope(&self, name: &str) -> bool {
+        !self.stays_native(name)
+            && self.configured_tools.iter().any(|spec| spec.name == name)
+            && self
+                .tools
+                .get(name)
+                .is_some_and(|tool| !self.plan_mode || tool.allowed_in_plan_mode())
+    }
+
+    fn script_tool_blocked_by_plan_mode(&self, name: &str) -> bool {
+        self.plan_mode
+            && !self.stays_native(name)
+            && self.configured_tools.iter().any(|spec| spec.name == name)
+            && self
+                .tools
+                .get(name)
+                .is_some_and(|tool| !tool.allowed_in_plan_mode())
+    }
+
+    fn script_tools(&self) -> Vec<ToolSpec> {
+        self.configured_tools
+            .iter()
+            .filter(|spec| self.script_tool_in_scope(&spec.name))
+            .cloned()
+            .collect()
     }
 
     /// Applies plan-mode tool filtering and injects one transition notice
     /// whenever plan mode enters or exits.
     fn sync_plan_mode(&mut self) {
         self.sync_advertised_tools();
-        let bash_available = self.session.tools.iter().any(|spec| spec.name == "bash");
-        let prompt = plan_mode_prompt(bash_available);
+        let bash_available = self.session.tools.iter().any(|spec| spec.name == "bash")
+            || (self.tool_mode == ToolMode::CodeV1 && self.script_tool_in_scope("bash"));
+        let prompt = self
+            .plan_mode_prompt_override
+            .as_deref()
+            .unwrap_or_else(|| plan_mode_prompt(bash_available));
         match (self.plan_mode, self.plan_mode_announced) {
             (true, None) if self.session.history.is_empty() => {
                 self.session.append_system(prompt);
-                self.plan_prompt_in_system = Some(prompt);
+                self.plan_prompt_in_system = Some(prompt.to_owned());
                 self.plan_mode_announced = Some(true);
             }
             (true, None | Some(false)) => {
@@ -887,7 +1150,7 @@ impl Harness {
             }
             (false, Some(true)) => {
                 if let Some(appended) = self.plan_prompt_in_system.take() {
-                    strip_system_suffix(&mut self.session.system, appended);
+                    strip_system_suffix(&mut self.session.system, &appended);
                 }
                 self.session.push_message(Message::user(format!(
                     "[plan mode]\n{PLAN_MODE_OFF_NOTICE}"
@@ -900,15 +1163,341 @@ impl Harness {
 
     /// Whether `call` names a registered tool that may run beside another.
     fn is_parallel_safe(&self, call: &ToolCall) -> bool {
+        if self.tool_mode == ToolMode::CodeV1
+            && matches!(call.name.as_str(), code_mode::SCRIPT | code_mode::CATALOG)
+        {
+            return false;
+        }
         self.tools
             .get(&call.name)
             .is_some_and(|tool| tool.parallel_safe())
+    }
+
+    async fn run_code_call<F>(
+        &mut self,
+        call: &ToolCall,
+        image_messages: &mut Vec<Vec<ImageAttachment>>,
+        on_event: &mut F,
+    ) -> Part
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        if !self.session.tools.iter().any(|spec| spec.name == call.name) {
+            return Part::tool_result(
+                call.id.clone(),
+                "code mode tools are unavailable in this scope",
+                true,
+            );
+        }
+        let summary = if call.name == code_mode::SCRIPT {
+            "run a bounded JavaScript tool script"
+        } else {
+            "look up script tool schemas"
+        };
+        let started = Instant::now();
+        on_event(RunEvent::ToolStarted {
+            call_id: call.id.as_str(),
+            name: &call.name,
+            summary,
+            arguments: &call.arguments,
+        });
+        let mut child_calls = 0usize;
+        let outcome = match serde_json::from_str::<serde_json::Value>(&call.arguments) {
+            Ok(args) if call.name == code_mode::SCRIPT => match parse_script_code(&args) {
+                Ok(code) => {
+                    self.run_script(
+                        &call.id,
+                        code.to_owned(),
+                        &mut child_calls,
+                        image_messages,
+                        on_event,
+                    )
+                    .await
+                }
+                Err(msg) => ToolOutcome::error(msg),
+            },
+            Ok(args) => self.script_catalog(&args),
+            Err(_) => ToolOutcome::error("expected a JSON object with the tool's arguments"),
+        };
+        let limit = if call.name == code_mode::SCRIPT {
+            self.limits
+                .max_output_bytes
+                .min(code_mode::MAX_RESULT_BYTES)
+        } else {
+            self.limits.max_output_bytes
+        };
+        let output = code_mode::bounded_output(&outcome.text, limit);
+        if child_calls == 0 {
+            self.budget.observe_call(
+                &call.name,
+                &call.arguments,
+                summary,
+                &output,
+                outcome.is_error,
+                None,
+            );
+        }
+        on_event(RunEvent::ToolFinished {
+            call_id: call.id.as_str(),
+            name: &call.name,
+            is_error: outcome.is_error,
+            preview: &preview(&output, 160),
+            output: &output,
+            images: &[],
+            duration_ms: u64::try_from(started.elapsed().as_millis()).ok(),
+        });
+        Part::tool_result(call.id.clone(), output, outcome.is_error)
+    }
+
+    fn script_catalog(&self, args: &serde_json::Value) -> ToolOutcome {
+        let Some(obj) = args.as_object() else {
+            return ToolOutcome::error("script_tools expects an optional `name` string");
+        };
+        for (key, value) in obj {
+            match key.as_str() {
+                "name" | "label" if value.is_string() => {}
+                _ => return ToolOutcome::error("script_tools expects an optional `name` string"),
+            }
+        }
+        let tools = self.script_tools();
+        let schema = |spec: &ToolSpec| {
+            serde_json::json!({
+                "name": spec.name, "description": spec.description, "input_schema": spec.input_schema
+            })
+        };
+        match obj.get("name").and_then(|v| v.as_str()) {
+            None => ToolOutcome::ok(
+                serde_json::json!(tools.iter().map(|spec| &spec.name).collect::<Vec<_>>())
+                    .to_string(),
+            ),
+            Some(name) => tools.iter().find(|spec| spec.name == name).map_or_else(
+                || ToolOutcome::error("no script tool with that name is available"),
+                |spec| ToolOutcome::ok(schema(spec).to_string()),
+            ),
+        }
+    }
+
+    async fn run_script<F>(
+        &mut self,
+        id: &ToolCallId,
+        code: String,
+        count: &mut usize,
+        image_messages: &mut Vec<Vec<ImageAttachment>>,
+        on_event: &mut F,
+    ) -> ToolOutcome
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        let deadline = Instant::now() + code_mode::TIMEOUT.min(self.limits.timeout);
+        let deadline = self
+            .limits
+            .deadline
+            .map_or(deadline, |run| run.min(deadline));
+        let cancel = self.cancel.child_token();
+        let _cleanup = cancel.clone().drop_guard();
+        let timer_cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = timer_cancel.cancelled() => {}
+                () = tokio::time::sleep_until(deadline.into()) => timer_cancel.cancel(),
+            }
+        });
+        let tool_names: Vec<String> = self
+            .script_tools()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        let (send, mut receive) = mpsc::channel(1);
+        let worker_cancel = cancel.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            code_mode::execute(&code, &tool_names, send, worker_cancel, deadline)
+        });
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    // The worker can be waiting for the host. Dropping the receiver
+                    // releases it; the interpreter also checks cancellation itself.
+                    break Err(if self.cancel.is_cancelled() { "cancelled" } else { "deadline reached" }.to_owned());
+                }
+                result = &mut worker => {
+                    break result.unwrap_or_else(|_| Err("interpreter stopped unexpectedly".to_owned()));
+                }
+                Some(request) = receive.recv() => {
+                    if *count + request.calls.len() > code_mode::MAX_CALLS {
+                        break Err(format!("the {}-child-call limit was reached", code_mode::MAX_CALLS));
+                    }
+                    let outcomes = self
+                        .dispatch_script_batch(id, count, request.calls, &cancel, image_messages, on_event)
+                        .await;
+                    let _ = request.reply.send(outcomes);
+                }
+            }
+        };
+        match result {
+            Ok(text) => ToolOutcome::ok(text),
+            Err(error) => ToolOutcome::error(format!(
+                "script stopped after {count} child call(s): {error}"
+            )),
+        }
+    }
+
+    async fn dispatch_script_batch<F>(
+        &mut self,
+        parent: &ToolCallId,
+        count: &mut usize,
+        calls: Vec<code_mode::Invocation>,
+        cancel: &CancellationToken,
+        image_messages: &mut Vec<Vec<ImageAttachment>>,
+        on_event: &mut F,
+    ) -> Vec<ToolOutcome>
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        let calls: Vec<_> = calls
+            .into_iter()
+            .map(|call| {
+                *count += 1;
+                ToolCall {
+                    id: ToolCallId::new(format!("{}/script/{count}", parent.as_str())),
+                    name: call.name,
+                    arguments: call.args.to_string(),
+                }
+            })
+            .collect();
+        let mut results = Vec::with_capacity(calls.len());
+        let mut index = 0;
+        while index < calls.len() {
+            let end = self.parallel_batch_end(&calls, index);
+            let mut batch = Vec::with_capacity(end - index);
+            for call in &calls[index..end] {
+                let refused = if cancel.is_cancelled() {
+                    Some("cancelled before execution".to_owned())
+                } else if self.script_tool_blocked_by_plan_mode(&call.name) {
+                    Some(format!(
+                        "plan mode: `{}` is disabled while plan mode is active; \
+                         use inspection tools or turn plan mode off before making changes",
+                        call.name
+                    ))
+                } else if !self.script_tool_in_scope(&call.name) {
+                    Some(
+                        "tool is not available inside script; call script_tools for the allowed tools"
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                batch.push(if let Some(message) = refused {
+                    PreparedCall::immediate(call, ToolOutcome::error(message), false, String::new())
+                } else {
+                    self.prepare_dispatch(call, cancel, on_event).await
+                });
+            }
+            run_batch(&mut batch).await;
+            for prepared in batch {
+                let call_arguments = prepared.arguments.clone();
+                let mut record = ScriptToolRecord {
+                    parent_call_id: parent.as_str().to_owned(),
+                    call_id: prepared.call_id.as_str().to_owned(),
+                    name: prepared.name.clone(),
+                    is_error: false,
+                    duration_ms: prepared.started_at.map_or(0, |start| {
+                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+                    }),
+                    files: Vec::new(),
+                    command: None,
+                };
+                let outcome = self.observe_tool(
+                    prepared,
+                    Some(self.limits.max_output_bytes.min(code_mode::MAX_TOOL_BYTES)),
+                    &mut |event| match event {
+                        // Nested output is for the script, not the terminal/trace.
+                        RunEvent::ToolFinished {
+                            call_id,
+                            name,
+                            is_error,
+                            duration_ms,
+                            ..
+                        } => {
+                            on_event(RunEvent::ToolFinished {
+                                call_id,
+                                name,
+                                is_error,
+                                duration_ms,
+                                images: &[],
+                                output: "",
+                                preview: "result retained inside script",
+                            });
+                        }
+                        other => on_event(other),
+                    },
+                );
+                let mut child_facts = crate::working_memory::ObservedFacts::default();
+                child_facts.observe_tool_call(
+                    &record.name,
+                    &call_arguments,
+                    &outcome.text,
+                    outcome.is_error,
+                );
+                record.is_error = outcome.is_error;
+                record.files = child_facts.files;
+                record.command = child_facts.commands.into_iter().next();
+                self.session.note_script_tool(&record);
+                if !outcome.images.is_empty() {
+                    image_messages.push(outcome.images);
+                }
+                results.push(ToolOutcome {
+                    text: outcome.text,
+                    is_error: outcome.is_error,
+                    images: Vec::new(),
+                });
+            }
+            index = end;
+        }
+        results
+    }
+
+    fn parallel_batch_end(&self, calls: &[ToolCall], index: usize) -> usize {
+        let mut end = index + 1;
+        if self.is_parallel_safe(&calls[index]) {
+            while end < calls.len() && self.is_parallel_safe(&calls[end]) {
+                end += 1;
+            }
+        }
+        end
     }
 
     /// Resolves, announces, parses and permission-checks one call. The result
     /// is either immediate (unknown, malformed, denied) or an execution future
     /// that `run_batch` polls beside the other prepared futures.
     async fn prepare<F>(&self, call: &ToolCall, on_event: &mut F) -> PreparedCall
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        if self.tool_mode == ToolMode::CodeV1
+            && !self.session.tools.iter().any(|spec| spec.name == call.name)
+        {
+            let message = if self.script_tool_in_scope(&call.name) {
+                "this tool is only available inside script in code mode"
+            } else {
+                "this tool is not available in the current tool scope"
+            };
+            return PreparedCall::immediate(
+                call,
+                ToolOutcome::error(message),
+                false,
+                String::new(),
+            );
+        }
+        self.prepare_dispatch(call, &self.cancel, on_event).await
+    }
+
+    async fn prepare_dispatch<F>(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        on_event: &mut F,
+    ) -> PreparedCall
     where
         F: for<'a> FnMut(RunEvent<'a>),
     {
@@ -945,6 +1534,7 @@ impl Harness {
             call_id: call.id.as_str(),
             name: &call.name,
             summary: &summary,
+            arguments: &call.arguments,
         });
 
         if self.plan_mode && !tool.allowed_in_plan_mode() {
@@ -960,11 +1550,12 @@ impl Harness {
             );
         }
 
-        match self
-            .permissions
-            .check(&call.name, &summary, &arguments, &self.cancel)
-            .await
-        {
+        let permission = tokio::select! {
+            biased;
+            () = cancel.cancelled() => PermissionDecision::deny("cancelled"),
+            decision = self.permissions.check(&call.name, &summary, &arguments, cancel) => decision,
+        };
+        match permission {
             PermissionDecision::Deny { reason } => PreparedCall::immediate(
                 call,
                 ToolOutcome::error(format!("permission denied: {reason}")),
@@ -972,7 +1563,7 @@ impl Harness {
                 summary,
             ),
             PermissionDecision::Allow => {
-                let cancel = self.cancel.clone();
+                let cancel = cancel.clone();
                 let limits = self.limits.clone();
                 let context = ToolContext {
                     workspace: self.workspace.clone(),
@@ -989,6 +1580,9 @@ impl Harness {
                 let call_id = call.id.as_str().to_owned();
                 let hook_input = arguments.clone();
                 let future = Box::pin(async move {
+                    if cancel.is_cancelled() {
+                        return ToolOutcome::error("cancelled before execution");
+                    }
                     let hook_call = ToolHook {
                         session_id: &hook_session,
                         cwd: &hook_cwd,
@@ -1000,17 +1594,34 @@ impl Harness {
                     if let Err(message) = hooks.pre_tool(&hook_call).await {
                         return ToolOutcome::error(message);
                     }
-                    let execution =
-                        tokio::time::timeout(limits.timeout, tool.execute(arguments, &context));
-                    let outcome = tokio::select! {
-                        _ = cancel.cancelled() => return ToolOutcome::error("cancelled"),
-                        result = execution => match result {
-                            Ok(outcome) => outcome,
-                            Err(_) => ToolOutcome::error(format!(
-                                "tool timed out after {}ms",
-                                limits.timeout.as_millis()
-                            )),
-                        },
+                    let run_tool = async {
+                        if tool_name == AGENT_TOOL_NAME {
+                            crate::subagent::PARENT_CALL_ID
+                                .scope(call_id.clone(), tool.execute(arguments, &context))
+                                .await
+                        } else {
+                            tool.execute(arguments, &context).await
+                        }
+                    };
+                    let outcome = if let Some(timeout) = tool.timeout(&limits) {
+                        let execution = tokio::time::timeout(timeout, run_tool);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return ToolOutcome::error("cancelled"),
+                            result = execution => match result {
+                                Ok(outcome) => outcome,
+                                Err(_) => ToolOutcome::error(format!(
+                                    "tool timed out after {}ms",
+                                    timeout.as_millis()
+                                )),
+                            },
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return ToolOutcome::error("cancelled"),
+                            outcome = run_tool => outcome,
+                        }
                     };
                     if let Err(message) = hooks.post_tool(&hook_call, &outcome.text).await {
                         let text = if outcome.text.is_empty() {
@@ -1031,6 +1642,7 @@ impl Harness {
                     outcome: None,
                     future: Some(future),
                     test_command,
+                    started_at: Some(Instant::now()),
                 }
             }
         }
@@ -1044,6 +1656,23 @@ impl Harness {
     where
         F: for<'a> FnMut(RunEvent<'a>),
     {
+        let id = prepared.call_id.clone();
+        let outcome = self.observe_tool(prepared, None, on_event);
+        (
+            Part::tool_result(id, outcome.text, outcome.is_error),
+            outcome.images,
+        )
+    }
+
+    fn observe_tool<F>(
+        &mut self,
+        prepared: PreparedCall,
+        script_output_limit: Option<usize>,
+        on_event: &mut F,
+    ) -> ToolOutcome
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
         let ToolOutcome {
             text: raw_text,
             is_error,
@@ -1051,7 +1680,10 @@ impl Harness {
         } = prepared
             .outcome
             .expect("every prepared call has an outcome before it is finished");
-        let text = truncate_output(&raw_text, self.limits.max_output_bytes);
+        let text = match script_output_limit {
+            Some(limit) => code_mode::bounded_output(&raw_text, limit),
+            None => truncate_output(&raw_text, self.limits.max_output_bytes),
+        };
         let test_run = if self.test_loop || self.budget.is_enabled() {
             prepared
                 .test_command
@@ -1073,6 +1705,9 @@ impl Harness {
             is_error,
             test_run.as_ref(),
         );
+        let duration_ms = prepared
+            .started_at
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let preview = preview(&text, 160);
         if prepared.announced {
             on_event(RunEvent::ToolFinished {
@@ -1080,9 +1715,16 @@ impl Harness {
                 name: prepared.name.as_str(),
                 is_error,
                 preview: &preview,
+                output: &text,
+                images: &images,
+                duration_ms,
             });
         }
-        (Part::tool_result(prepared.call_id, text, is_error), images)
+        ToolOutcome {
+            text,
+            is_error,
+            images,
+        }
     }
 }
 
@@ -1127,6 +1769,7 @@ struct PreparedCall {
     /// Set when the call is a `bash` command that looks like a test runner.
     /// The finished output is parsed once.
     test_command: Option<String>,
+    started_at: Option<Instant>,
 }
 
 impl PreparedCall {
@@ -1140,7 +1783,39 @@ impl PreparedCall {
             outcome: Some(outcome),
             future: None,
             test_command: None,
+            started_at: None,
         }
+    }
+}
+
+/// Polls execution futures concurrently in bounded chunks while forwarding any
+/// live subagent lifecycle events into `on_event` without blocking completion.
+async fn run_batch_with_events<F>(
+    batch: &mut [PreparedCall],
+    subagent_rx: &mut Option<mpsc::UnboundedReceiver<SubagentEvent>>,
+    on_event: &mut F,
+) where
+    F: for<'a> FnMut(RunEvent<'a>),
+{
+    let Some(rx) = subagent_rx.as_mut() else {
+        run_batch(batch).await;
+        return;
+    };
+    let fut = run_batch(batch);
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut fut => break,
+            event = rx.recv() => {
+                if let Some(event) = event {
+                    on_event(RunEvent::Subagent(&event));
+                }
+            }
+        }
+    }
+    while let Ok(event) = rx.try_recv() {
+        on_event(RunEvent::Subagent(&event));
     }
 }
 
@@ -1203,6 +1878,25 @@ fn parse_arguments(raw: &str) -> Result<serde_json::Value, String> {
         Ok(value) => Ok(serde_json::json!({"value": value})),
         Err(error) => Err(format!("invalid tool arguments: {error}")),
     }
+}
+
+fn parse_script_code(args: &serde_json::Value) -> Result<&str, &'static str> {
+    const ERR: &str = "script expects a JSON object with a required `code` string (at most 32 KiB) and `label`, e.g. {\"code\": \"return tool('read', {path: 'file.txt'}).text\", \"label\": \"Reading file\"}";
+    let Some(obj) = args.as_object() else {
+        return Err(ERR);
+    };
+    let mut code = None;
+    for (key, value) in obj {
+        match key.as_str() {
+            "code" => match value.as_str() {
+                Some(s) if s.len() <= code_mode::MAX_CODE_BYTES => code = Some(s),
+                _ => return Err(ERR),
+            },
+            "label" if value.is_string() => {}
+            _ => return Err(ERR),
+        }
+    }
+    code.ok_or(ERR)
 }
 
 fn preview(text: &str, max_bytes: usize) -> String {

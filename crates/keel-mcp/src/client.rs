@@ -43,6 +43,7 @@ pub struct RemoteTool {
 pub struct CallResult {
     pub text: String,
     pub is_error: bool,
+    pub images: Vec<keel_tools::ImageAttachment>,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -397,9 +398,29 @@ impl McpClient {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let mut parts = Vec::new();
+        let mut images = Vec::new();
         if let Some(content) = object.get("content").and_then(Value::as_array) {
             for item in content {
                 parts.push(render_content(item));
+                if item.get("type").and_then(Value::as_str) == Some("image")
+                    && let Some(data) = item
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|data| !data.is_empty())
+                {
+                    let mime = item
+                        .get("mimeType")
+                        .or_else(|| item.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png")
+                        .to_owned();
+                    images.push(keel_tools::ImageAttachment {
+                        mime,
+                        data: data.to_owned(),
+                        caption: "image from MCP tool".to_owned(),
+                        detail: None,
+                    });
+                }
             }
         } else if let Some(structured) = object.get("structuredContent") {
             parts.push(
@@ -412,6 +433,7 @@ impl McpClient {
         Ok(CallResult {
             text: parts.join("\n"),
             is_error,
+            images,
         })
     }
 

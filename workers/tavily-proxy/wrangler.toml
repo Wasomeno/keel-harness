@@ -1,0 +1,10 @@
+name = "keel-tavily-proxy"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+workers_dev = true
+
+[vars]
+# Optional response cache TTL in seconds (0 disables edge caching).
+CACHE_TTL_SECS = "900"
+# Maximum search results allowed per request (clamped up to 10).
+MAX_RESULTS_CAP = "5"

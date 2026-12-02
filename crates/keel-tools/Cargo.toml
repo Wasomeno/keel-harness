@@ -8,6 +8,7 @@ description = "Tool registry, sandbox and built-in tools for keel"
 
 [dependencies]
 keel-llm-types.workspace = true
+keel-optmem.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -15,6 +16,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 ignore.workspace = true
 globset.workspace = true
+reqwest.workspace = true
+url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }

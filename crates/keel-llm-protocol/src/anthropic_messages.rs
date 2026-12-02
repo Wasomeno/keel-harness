@@ -473,27 +473,58 @@ impl Protocol for AnthropicMessages {
         }
 
         let mut max_tokens = request.max_output_tokens.unwrap_or(4096);
-        let mut thinking_budget = None;
+        let mut thinking_mode: Option<Value> = None;
+        let mut output_config: Option<Value> = None;
         if let Some(effort) = request.reasoning {
             if self.compat.supports_reasoning {
-                let budget = match effort {
-                    keel_llm_types::ReasoningEffort::Minimal => 1024,
-                    keel_llm_types::ReasoningEffort::Low => 2048,
-                    keel_llm_types::ReasoningEffort::Medium => 8192,
-                    keel_llm_types::ReasoningEffort::High => 16384,
-                };
-                if max_tokens <= budget {
-                    max_tokens = budget + 1024;
-                    warnings.push(format!(
-                        "anthropic-messages: raised max_tokens to {max_tokens} to fit the thinking budget"
-                    ));
-                }
-                thinking_budget = Some(budget);
-                if request.temperature.is_some() {
-                    warnings.push(
-                        "anthropic-messages: temperature is ignored when thinking is enabled"
-                            .to_owned(),
-                    );
+                if self.compat.supports_adaptive_thinking {
+                    match effort {
+                        keel_llm_types::ReasoningEffort::Off
+                        | keel_llm_types::ReasoningEffort::None => {
+                            thinking_mode = Some(json!({"type": "disabled"}));
+                        }
+                        _ => {
+                            let label = match effort {
+                                keel_llm_types::ReasoningEffort::Minimal => "low",
+                                other => other.as_str(),
+                            };
+                            thinking_mode = Some(json!({"type": "adaptive"}));
+                            output_config = Some(json!({"effort": label}));
+                            if request.temperature.is_some() {
+                                warnings.push(
+                                    "anthropic-messages: temperature is ignored when thinking is enabled"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                } else if !matches!(
+                    effort,
+                    keel_llm_types::ReasoningEffort::Off | keel_llm_types::ReasoningEffort::None
+                ) {
+                    let budget = match effort {
+                        keel_llm_types::ReasoningEffort::Minimal => 1024,
+                        keel_llm_types::ReasoningEffort::Low => 2048,
+                        keel_llm_types::ReasoningEffort::Medium => 8192,
+                        keel_llm_types::ReasoningEffort::High => 16384,
+                        keel_llm_types::ReasoningEffort::Xhigh => 32768,
+                        keel_llm_types::ReasoningEffort::Max => 65536,
+                        keel_llm_types::ReasoningEffort::Off
+                        | keel_llm_types::ReasoningEffort::None => unreachable!(),
+                    };
+                    if max_tokens <= budget {
+                        max_tokens = budget + 1024;
+                        warnings.push(format!(
+                            "anthropic-messages: raised max_tokens to {max_tokens} to fit the thinking budget"
+                        ));
+                    }
+                    thinking_mode = Some(json!({"type": "enabled", "budget_tokens": budget}));
+                    if request.temperature.is_some() {
+                        warnings.push(
+                            "anthropic-messages: temperature is ignored when thinking is enabled"
+                                .to_owned(),
+                        );
+                    }
                 }
             } else {
                 warnings.push(
@@ -508,18 +539,25 @@ impl Protocol for AnthropicMessages {
         body.insert("stream".to_owned(), json!(true));
         body.insert("max_tokens".to_owned(), json!(max_tokens));
 
-        if let Some(budget) = thinking_budget {
-            body.insert(
-                "thinking".to_owned(),
-                json!({"type": "enabled", "budget_tokens": budget}),
-            );
-        } else if let Some(temperature) = request.temperature {
-            if self.compat.supports_temperature {
-                if temperature > 1.0 {
-                    warnings
-                        .push("anthropic-messages: temperature above 1.0 was clamped".to_owned());
+        let thinking_active = thinking_mode
+            .as_ref()
+            .is_some_and(|v| v.get("type").and_then(Value::as_str) != Some("disabled"));
+        if let Some(thinking) = thinking_mode {
+            body.insert("thinking".to_owned(), thinking);
+        }
+        if let Some(cfg) = output_config {
+            body.insert("output_config".to_owned(), cfg);
+        }
+        if !thinking_active {
+            if let Some(temperature) = request.temperature {
+                if self.compat.supports_temperature {
+                    if temperature > 1.0 {
+                        warnings.push(
+                            "anthropic-messages: temperature above 1.0 was clamped".to_owned(),
+                        );
+                    }
+                    body.insert("temperature".to_owned(), json!(temperature.clamp(0.0, 1.0)));
                 }
-                body.insert("temperature".to_owned(), json!(temperature.clamp(0.0, 1.0)));
             }
         }
 

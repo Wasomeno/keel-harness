@@ -1,0 +1,2 @@
+[env]
+KEEL_WEB_SEARCH_PROXY_URL = "https://keel-tavily-proxy.kevinanandapradipta.workers.dev"

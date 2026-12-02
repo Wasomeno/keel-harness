@@ -1892,6 +1892,31 @@ class ConfigTests(unittest.TestCase):
             "https://other.example/v2",
         )
 
+    def test_tool_mode_wires_into_config_and_keel_argv(self) -> None:
+        default_cfg = runner.config_from_args(self.parse())
+        self.assertIsNone(default_cfg.tool_mode)
+        self.assertNotIn(
+            "--tool-mode",
+            runner.keel_chat_argv("neuralwatt/deepseek-v4.1-flash", "fix", 10),
+        )
+
+        direct_cfg = runner.config_from_args(self.parse("--tool-mode", "direct"))
+        self.assertEqual(direct_cfg.tool_mode, "direct")
+        self.assertEqual(runner.config_record(direct_cfg)["tool_mode"], "direct")
+
+        chat = runner.keel_chat_argv(
+            "neuralwatt/deepseek-v4.1-flash",
+            "fix",
+            10,
+            tool_mode=direct_cfg.tool_mode,
+        )
+        self.assertIn("--tool-mode", chat)
+        self.assertEqual(chat[chat.index("--tool-mode") + 1], "direct")
+
+        retry = runner.keel_retry_argv("retry", 5, tool_mode="code")
+        self.assertIn("--tool-mode", retry)
+        self.assertEqual(retry[retry.index("--tool-mode") + 1], "code")
+
     def test_zero_one_two_trial_sequence_is_pass_at_k_eligible(self) -> None:
         traces = []
         for index in range(3):
@@ -2089,6 +2114,108 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn("super-secret-value", joined)
         self.assertIn("-e", argv)
         self.assertIn("NEURALWATT_API_KEY", argv)
+
+    def test_grok_resolves_and_refreshes_oauth_store_without_exposing_argv(self) -> None:
+        config = make_config(keel_target="grok/grok-4")
+        with tempfile.TemporaryDirectory() as temporary:
+            cred_path = Path(temporary) / "credentials.json"
+            cred_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "credentials": {
+                            "grok": {
+                                "access_token": "expired-grok-access",
+                                "refresh_token": "grok-refresh",
+                                "expires_at": 100,
+                                "client_id": "client-1",
+                                "token_url": "https://auth.x.ai/oauth2/token",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            class _FakeResp:
+                status = 200
+
+                def read(self) -> bytes:
+                    return json.dumps(
+                        {
+                            "access_token": "fresh-grok-access",
+                            "expires_in": 3600,
+                        }
+                    ).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_: object) -> None:
+                    return None
+
+            with mock.patch.object(
+                runner.keel_credentials.urllib.request,
+                "urlopen",
+                return_value=_FakeResp(),
+            ), mock.patch.object(
+                runner.keel_credentials.time, "time", return_value=200.0
+            ):
+                specs, subprocess_env = runner.resolve_agent_env(
+                    config,
+                    TEST_NETWORK,
+                    environ={"KEEL_CREDENTIALS": str(cred_path)},
+                )
+
+            self.assertEqual(subprocess_env, {"XAI_API_KEY": "fresh-grok-access"})
+            self.assertIn(("XAI_API_KEY", None), specs)
+            self.assertIn(
+                ("KEEL_GROK_BASE_URL", "http://keel-test-relay:8080/v1"), specs
+            )
+            argv = runner._docker_exec_argv(
+                "container", ["keel", "chat"], specs, "/testbed"
+            )
+            self.assertNotIn("fresh-grok-access", " ".join(argv))
+            self.assertNotIn("grok-refresh", " ".join(argv))
+
+    def test_host_env_takes_precedence_over_stored_credential(self) -> None:
+        config = make_config(keel_target="grok/grok-4")
+        with tempfile.TemporaryDirectory() as temporary:
+            cred_path = Path(temporary) / "credentials.json"
+            cred_path.write_text(
+                json.dumps(
+                    {"version": 1, "credentials": {"grok": "store-secret"}}
+                ),
+                encoding="utf-8",
+            )
+            names, subprocess_env = runner.resolve_provider_env(
+                config,
+                require=True,
+                environ={
+                    "XAI_API_KEY": "env-secret",
+                    "KEEL_CREDENTIALS": str(cred_path),
+                },
+            )
+        self.assertEqual(names, ["XAI_API_KEY"])
+        self.assertEqual(subprocess_env, {})
+
+    def test_run_agent_passes_stored_secret_only_in_subprocess_env(self) -> None:
+        fake = FakeRunner()
+        docker = runner.Docker(fake)
+        runner.run_agent(
+            docker,
+            "container",
+            ["keel", "chat"],
+            [("XAI_API_KEY", None)],
+            60,
+            subprocess_env={"XAI_API_KEY": "store-grok-token"},
+        )
+        self.assertEqual(len(fake.calls), 1)
+        argv, kwargs = fake.calls[0]
+        self.assertNotIn("store-grok-token", " ".join(argv))
+        self.assertIn("-e", argv)
+        self.assertIn("XAI_API_KEY", argv)
+        self.assertEqual(kwargs["env"], {"XAI_API_KEY": "store-grok-token"})
 
 
 class OrchestrationTests(unittest.TestCase):

@@ -386,6 +386,12 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
             api_key="sk-test",
             execution_base_url="https://api.neuralwatt.com/v1",
         )
+        self._cred_env_patch = patch.dict(
+            os.environ,
+            {"KEEL_CREDENTIALS": str(self.root / "absent-credentials.json")},
+        )
+        self._cred_env_patch.start()
+        self.addCleanup(self._cred_env_patch.stop)
 
     def tearDown(self) -> None:
         self.tempdir.cleanup()
@@ -741,7 +747,49 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_runtime_env_rejects_unsupported_provider_cleanly(self) -> None:
         agent = self.make_agent()
         with self.assertRaisesRegex(ValueError, "not supported by this adapter"):
-            agent._runtime_env_dict("grok/unmapped")
+            agent._runtime_env_dict("bedrock/unmapped")
+
+    async def test_grok_and_xai_derive_and_resolve_from_oauth_store(self) -> None:
+        cred_path = self.root / "credentials.json"
+        cred_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "credentials": {
+                        "grok": {
+                            "access_token": "grok-sub-token",
+                            "refresh_token": "grok-refresh-token",
+                            "expires_at": 5000,
+                            "client_id": "client-1",
+                            "token_url": "https://auth.x.ai/oauth2/token",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.connection = StubConnection(
+            provider="xai",
+            model_id="grok-4",
+            api_key=None,
+            execution_base_url="https://api.x.ai/v1",
+        )
+        agent = self.make_agent(
+            keel_target=None,
+            model_name="xai/grok-4",
+            skip_install=True,
+        )
+        self.env.rg_available = True
+        with patch.dict(os.environ, {"KEEL_CREDENTIALS": str(cred_path)}), patch.object(
+            keel_agent.keel_credentials.time, "time", return_value=1000.0
+        ):
+            await agent.configure(self.env)
+            self.assertEqual(agent._resolved_keel_target, "grok/grok-4")
+            await agent.run("fix the bug", self.env, StubAgentContext())
+
+        chat = self.env.last_exec("keel chat")
+        self.assertEqual(chat["env"]["XAI_API_KEY"], "grok-sub-token")
+        self.assertEqual(chat["env"]["KEEL_GROK_BASE_URL"], "https://api.x.ai/v1")
 
     async def test_auto_target_derives_and_validates_in_catalog(self) -> None:
         self.connection = StubConnection(
@@ -802,6 +850,19 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"--prompt {shlex.quote(instruction)}", chat["command"])
         self.assertIn("--yes --jobs --max-turns 7", chat["command"])
         self.assertIn("--budget-discipline", chat["command"])
+
+    async def test_tool_mode_option_validates_and_passes_flag(self) -> None:
+        with self.assertRaisesRegex(ValueError, "tool_mode"):
+            self.make_agent(tool_mode="bogus")
+
+        env = FakeEnvironment(workdir="/app")
+        env.rg_available = True
+        agent = self.make_agent(tool_mode="direct", max_turns=9, skip_install=True)
+        await agent.configure(env)
+        await agent.run("fix", env, StubAgentContext())
+
+        chat = env.last_exec("keel chat")
+        self.assertIn("--yes --jobs --tool-mode direct --max-turns 9", chat["command"])
         self.assertIn("< /dev/null 2>&1 | tee /logs/agent/keel-chat.log", chat["command"])
         self.assertEqual(chat["cwd"], "/app")
         self.assertEqual(

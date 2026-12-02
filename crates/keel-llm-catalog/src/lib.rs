@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
-use keel_llm_types::{Compat, MaxTokensField, ProtocolId};
+use keel_llm_types::{Compat, MaxTokensField, ProtocolId, ReasoningEffort};
 
 const OVERLAY: &str = include_str!("../catalog/overlay.toml");
 const SNAPSHOT: &str = include_str!("../catalog/models.dev.toml");
@@ -119,6 +119,10 @@ pub struct ModelSpec {
     pub capabilities: Capabilities,
     #[serde(default)]
     pub compat: CompatOverrides,
+    /// Explicit per-model, per-provider reasoning effort presets. When empty and
+    /// `compat().supports_reasoning` is true, falls back to [`ReasoningEffort::DEFAULT_LEVELS`].
+    #[serde(default)]
+    pub reasoning_levels: Vec<ReasoningEffort>,
     #[serde(default)]
     pub deprecated: bool,
 }
@@ -159,6 +163,7 @@ pub struct CompatOverrides {
     pub supports_images: Option<bool>,
     pub supports_tools: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    pub supports_adaptive_thinking: Option<bool>,
     pub supports_stream_options: Option<bool>,
     pub supports_temperature: Option<bool>,
     pub supports_tool_choice_required: Option<bool>,
@@ -183,6 +188,9 @@ impl ModelSpec {
         if let Some(value) = self.compat.supports_reasoning {
             compat.supports_reasoning = value;
         }
+        if let Some(value) = self.compat.supports_adaptive_thinking {
+            compat.supports_adaptive_thinking = value;
+        }
         if let Some(value) = self.compat.supports_stream_options {
             compat.supports_stream_options = value;
         }
@@ -194,6 +202,16 @@ impl ModelSpec {
         }
 
         compat
+    }
+
+    pub fn effective_reasoning_levels(&self) -> Vec<ReasoningEffort> {
+        if !self.compat().supports_reasoning {
+            return Vec::new();
+        }
+        if !self.reasoning_levels.is_empty() {
+            return self.reasoning_levels.clone();
+        }
+        ReasoningEffort::DEFAULT_LEVELS.to_vec()
     }
 
     pub fn endpoint_path(&self) -> &str {
@@ -982,5 +1000,70 @@ name = "Tiny"
         assert!(loaded.warnings.is_empty());
         assert!(loaded.source.is_none());
         assert_eq!(loaded.catalog.providers.len(), 7);
+    }
+
+    #[test]
+    fn per_model_reasoning_levels_override_default_and_patch_cleanly() {
+        let base = Catalog::builtin();
+        let patch = r#"
+version = 1
+[[providers]]
+id = "gateway"
+name = "Gateway"
+base_url = "https://api.example.com"
+[[providers.models]]
+id = "deepseek-v4.1-flash"
+name = "DeepSeek V4.1 Flash"
+protocol = "openai-chat"
+reasoning_levels = ["off", "low", "high", "max"]
+[providers.models.capabilities]
+reasoning = true
+[[providers.models]]
+id = "claude-opus-5-5"
+name = "Claude Opus 5.5"
+protocol = "anthropic-messages"
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
+[providers.models.capabilities]
+reasoning = true
+[providers.models.compat]
+supports_adaptive_thinking = true
+[[providers.models]]
+id = "gpt-4.1"
+name = "GPT-4.1"
+protocol = "openai-responses"
+reasoning_levels = ["low", "high"]
+[providers.models.capabilities]
+reasoning = false
+"#;
+        let catalog = base.with_overlay(patch).expect("overlay");
+        let (_, ds) = catalog.find("gateway", "deepseek-v4.1-flash").unwrap();
+        assert_eq!(
+            ds.effective_reasoning_levels(),
+            vec![
+                ReasoningEffort::Off,
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max
+            ]
+        );
+        let (_, opus) = catalog.find("gateway", "claude-opus-5-5").unwrap();
+        assert!(opus.compat().supports_adaptive_thinking);
+        assert_eq!(
+            opus.effective_reasoning_levels(),
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max
+            ]
+        );
+        let (_, non_reasoning) = catalog.find("gateway", "gpt-4.1").unwrap();
+        assert!(non_reasoning.effective_reasoning_levels().is_empty());
+        let (_, default_openai) = catalog.find("openai", "gpt-5.5").unwrap();
+        assert_eq!(
+            default_openai.effective_reasoning_levels(),
+            ReasoningEffort::DEFAULT_LEVELS
+        );
     }
 }

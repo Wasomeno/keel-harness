@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" role="img" aria-labelledby="title desc">
+  <title id="title">5 Pieces of an Agent Harness</title>
+  <desc id="desc">Animated diagram of the five separate parts of an agent harness in plain English: AI Translator, Tool Runner, Safety Guardrails, Session Memory, and Offline Checks.</desc>
+  <style>
+    .bg { fill: #FAFAF9; }
+    .kicker { font: 600 12px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; letter-spacing: 0.14em; fill: #71717A; text-transform: uppercase; }
+    .label { font: 600 16px/1.25 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #18181B; }
+    .sub { font: 400 12.5px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #71717A; }
+    .caption { font: 500 14px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #52525B; }
+
+    .icon { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .bar { height: 2.5px; rx: 1.25px; }
+
+    /* Unified calm motion across the 5 independent components */
+    .pulse-ring {
+      fill: none;
+      stroke: #16A34A;
+      stroke-width: 1.4;
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: ring 2.8s ease-in-out infinite;
+    }
+    .pulse-bar {
+      animation: breathe 2.8s ease-in-out infinite;
+    }
+    .spin {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: rotate 8s linear infinite;
+    }
+    .sweep {
+      transform-origin: 0px 0px;
+      animation: rotate 4s linear infinite;
+    }
+    .plug-bob {
+      animation: bob 2.8s ease-in-out infinite;
+    }
+    .log-write {
+      stroke-dasharray: 12;
+      animation: writeLine 2.8s ease-in-out infinite;
+    }
+
+    @keyframes ring {
+      0%, 100% { opacity: 0.15; transform: scale(0.96); }
+      50% { opacity: 0.6; transform: scale(1.14); }
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 1; }
+    }
+    @keyframes rotate {
+      to { transform: rotate(360deg); }
+    }
+    @keyframes bob {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-2.5px); }
+    }
+    @keyframes writeLine {
+      0%, 100% { stroke-dashoffset: 10; opacity: 0.4; }
+      50% { stroke-dashoffset: 0; opacity: 1; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pulse-ring, .pulse-bar, .spin, .sweep, .plug-bob, .log-write {
+        animation: none;
+        opacity: 1;
+        stroke-dashoffset: 0;
+      }
+    }
+  </style>
+
+  <rect class="bg" width="960" height="390" rx="12" />
+
+  <!-- Header -->
+  <text x="480" y="54" text-anchor="middle" class="kicker">5 PIECES OF AN AGENT HARNESS</text>
+
+  <!-- Piece 1: AI Translator -->
+  <g transform="translate(56, 102)">
+    <rect class="bar pulse-bar" width="144" fill="#16A34A" />
+    <g transform="translate(72, 54)">
+      <circle class="pulse-ring" r="26" />
+      <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="21" />
+      <g class="plug-bob">
+        <path class="icon" stroke="#16A34A" d="M -5 -7 L -2 -3 M 5 -7 L 2 -3 M -6 0 L 6 0 L 3.5 6 H -3.5 Z M 0 6 V 10" />
+      </g>
+    </g>
+    <text x="72" y="112" text-anchor="middle" class="label">AI</text>
+    <text x="72" y="133" text-anchor="middle" class="label">Translator</text>
+    <text x="72" y="158" text-anchor="middle" class="sub">Talks to any AI model</text>
+    <text x="72" y="176" text-anchor="middle" class="sub">&amp; cleans broken chats</text>
+  </g>
+
+  <!-- Piece 2: Tool Runner -->
+  <g transform="translate(232, 102)">
+    <rect class="bar pulse-bar" width="144" fill="#52525B" />
+    <g transform="translate(72, 54)">
+      <circle class="pulse-ring" r="26" />
+      <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="21" />
+      <g class="spin">
+        <circle class="icon" stroke="#3F3F46" r="5.5" />
+        <path class="icon" stroke="#3F3F46" d="M 0 -9.5 V -7.5 M 0 7.5 V 9.5 M -9.5 0 H -7.5 M 7.5 0 H 9.5 M -6.7 -6.7 L -5.2 -5.2 M 5.2 5.2 L 6.7 6.7 M 6.7 -6.7 L 5.2 -5.2 M -5.2 5.2 L -6.7 6.7" />
+      </g>
+    </g>
+    <text x="72" y="112" text-anchor="middle" class="label">Tool</text>
+    <text x="72" y="133" text-anchor="middle" class="label">Runner</text>
+    <text x="72" y="158" text-anchor="middle" class="sub">Runs files &amp; commands</text>
+    <text x="72" y="176" text-anchor="middle" class="sub">and returns every result</text>
+  </g>
+
+  <!-- Piece 3: Safety Guardrails -->
+  <g transform="translate(408, 102)">
+    <rect class="bar pulse-bar" width="144" fill="#15803D" />
+    <g transform="translate(72, 54)">
+      <circle class="pulse-ring" r="26" />
+      <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="21" />
+      <path class="icon" stroke="#15803D" d="M 0 -9.5 L 8.5 -5.5 V 1 C 8.5 6 4.8 9.5 0 11 C -4.8 9.5 -8.5 6 -8.5 1 V -5.5 Z" />
+      <polyline class="icon log-write" stroke="#16A34A" points="-3.2,0.8 -0.8,3.2 3.8,-1.8" />
+    </g>
+    <text x="72" y="112" text-anchor="middle" class="label">Safety</text>
+    <text x="72" y="133" text-anchor="middle" class="label">Guardrails</text>
+    <text x="72" y="158" text-anchor="middle" class="sub">Asks before acting</text>
+    <text x="72" y="176" text-anchor="middle" class="sub">&amp; blocks risky access</text>
+  </g>
+
+  <!-- Piece 4: Session Memory -->
+  <g transform="translate(584, 102)">
+    <rect class="bar pulse-bar" width="144" fill="#52525B" />
+    <g transform="translate(72, 54)">
+      <circle class="pulse-ring" r="26" />
+      <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="21" />
+      <rect class="icon" stroke="#3F3F46" x="-7.5" y="-9.5" width="15" height="19" rx="2" />
+      <line class="icon" stroke="#3F3F46" x1="-4" y1="-4" x2="4" y2="-4" />
+      <line class="icon log-write" stroke="#16A34A" x1="-4" y1="0.5" x2="4" y2="0.5" />
+      <line class="icon log-write" stroke="#16A34A" x1="-4" y1="5" x2="2" y2="5" />
+    </g>
+    <text x="72" y="112" text-anchor="middle" class="label">Session</text>
+    <text x="72" y="133" text-anchor="middle" class="label">Memory</text>
+    <text x="72" y="158" text-anchor="middle" class="sub">Saves every turn</text>
+    <text x="72" y="176" text-anchor="middle" class="sub">&amp; trims long chats</text>
+  </g>
+
+  <!-- Piece 5: Offline Checks -->
+  <g transform="translate(760, 102)">
+    <rect class="bar pulse-bar" width="144" fill="#16A34A" />
+    <g transform="translate(72, 54)">
+      <circle class="pulse-ring" r="26" />
+      <circle fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1.5" r="21" />
+      <circle class="icon" stroke="#16A34A" r="8.5" />
+      <line class="icon" stroke="#16A34A" x1="-2.5" y1="-11" x2="2.5" y2="-11" />
+      <line class="icon sweep" stroke="#15803D" x1="0" y1="0" x2="0" y2="-5.5" />
+      <circle fill="#15803D" r="1.4" />
+    </g>
+    <text x="72" y="112" text-anchor="middle" class="label">Offline</text>
+    <text x="72" y="133" text-anchor="middle" class="label">Checks</text>
+    <text x="72" y="158" text-anchor="middle" class="sub">Tests without live AI</text>
+    <text x="72" y="176" text-anchor="middle" class="sub">&amp; stops stuck loops</text>
+  </g>
+
+  <!-- Bottom caption -->
+  <text x="480" y="342" text-anchor="middle" class="caption">Keeping each piece separate stops one bug from breaking the rest.</text>
+</svg>

@@ -12,12 +12,14 @@ keel-llm-protocol.workspace = true
 keel-llm-route.workspace = true
 keel-llm-catalog.workspace = true
 keel-tools.workspace = true
+boa_engine = { version = "0.20", default-features = false }
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

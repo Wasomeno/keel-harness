@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">Fast Reads, Safe Edits</title>
+  <desc id="desc">Diagram showing read-only actions running at the same time, waiting before file edits or commands run one at a time, and returning results in order.</desc>
+  <style>
+    .bg { fill: #FAFAF9; }
+    .kicker { font: 600 12px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; letter-spacing: 0.14em; fill: #71717A; text-transform: uppercase; }
+    .col-title { font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #52525B; }
+    .item { font: 600 14.5px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #18181B; }
+    .item-deep { font: 600 15px/1 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #15803D; }
+    .sub { font: 400 12.5px/1.3 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #71717A; }
+    .caption { font: 500 14px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; fill: #52525B; }
+    .track { fill: none; stroke: #E4E4E7; stroke-width: 2; stroke-linecap: round; }
+    .flow-green { fill: none; stroke: #16A34A; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 8 10; animation: dash 2.2s linear infinite; }
+    .flow-neutral { fill: none; stroke: #3F3F46; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 8 10; animation: dash 2.2s linear infinite; }
+    .pulse { animation: breathe 2.6s ease-in-out infinite; }
+    .check { fill: none; stroke: #16A34A; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    @keyframes dash {
+      to { stroke-dashoffset: -36; }
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 0.5; }
+      50% { opacity: 1; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .flow-green, .flow-neutral, .pulse { animation: none; opacity: 1; }
+    }
+  </style>
+
+  <rect class="bg" width="960" height="400" rx="12" />
+
+  <!-- Header -->
+  <text x="480" y="56" text-anchor="middle" class="kicker">FAST READS, SAFE EDITS</text>
+
+  <!-- Column headers -->
+  <text x="155" y="106" text-anchor="middle" class="col-title">Run at the same time</text>
+  <text x="540" y="106" text-anchor="middle" class="col-title">Wait before changing files</text>
+  <text x="815" y="106" text-anchor="middle" class="col-title">Results stay in order</text>
+
+  <!-- Left: 3 read-only tasks running together -->
+  <g transform="translate(80, 146)">
+    <circle class="pulse" cx="0" cy="0" r="5" fill="#16A34A" />
+    <text x="16" y="5" class="item">Open a file</text>
+    <path class="track" d="M 122 0 H 284 C 325 0, 325 58, 368 58" />
+    <path class="flow-green" d="M 122 0 H 284 C 325 0, 325 58, 368 58" />
+  </g>
+
+  <g transform="translate(80, 204)">
+    <circle class="pulse" cx="0" cy="0" r="5" fill="#16A34A" />
+    <text x="16" y="5" class="item">Search code</text>
+    <path class="track" d="M 122 0 H 368" />
+    <path class="flow-green" d="M 122 0 H 368" />
+  </g>
+
+  <g transform="translate(80, 262)">
+    <circle class="pulse" cx="0" cy="0" r="5" fill="#16A34A" />
+    <text x="16" y="5" class="item">Find files</text>
+    <path class="track" d="M 122 0 H 284 C 325 0, 325 -58, 368 -58" />
+    <path class="flow-green" d="M 122 0 H 284 C 325 0, 325 -58, 368 -58" />
+  </g>
+
+  <!-- Center: Pause line + single change -->
+  <line class="pulse" x1="462" y1="130" x2="462" y2="278" stroke="#18181B" stroke-width="3" stroke-linecap="round" />
+  <g transform="translate(486, 200)">
+    <text x="0" y="0" class="item-deep">Edit file or</text>
+    <text x="0" y="20" class="item-deep">run command</text>
+    <text x="0" y="40" class="sub">Runs one at a time</text>
+  </g>
+
+  <!-- Connector to results -->
+  <line class="track" x1="628" y1="204" x2="720" y2="204" />
+  <line class="flow-neutral" x1="628" y1="204" x2="720" y2="204" />
+  <path fill="none" stroke="#3F3F46" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M 713 198 L 720 204 L 713 210" />
+
+  <!-- Right: Ordered results -->
+  <g transform="translate(744, 146)">
+    <polyline class="check pulse" points="0,0 4,4 12,-4" />
+    <text x="24" y="4" class="sub">Open a file</text>
+  </g>
+  <g transform="translate(744, 184)">
+    <polyline class="check pulse" points="0,0 4,4 12,-4" />
+    <text x="24" y="4" class="sub">Search code</text>
+  </g>
+  <g transform="translate(744, 222)">
+    <polyline class="check pulse" points="0,0 4,4 12,-4" />
+    <text x="24" y="4" class="sub">Find files</text>
+  </g>
+  <g transform="translate(744, 260)">
+    <polyline class="check pulse" points="0,0 4,4 12,-4" />
+    <text x="24" y="4" class="sub">Edit / command</text>
+  </g>
+
+  <!-- Bottom caption -->
+  <text x="480" y="346" text-anchor="middle" class="caption">Reading happens together. Changes wait their turn so nothing collides.</text>
+</svg>

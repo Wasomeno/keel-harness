@@ -35,6 +35,8 @@ pub enum Phase {
     Waiting,
     /// A tool announced by `ToolStarted` is still running.
     Tool(String),
+    /// One or more child subagents are actively running.
+    Subagent { active: usize, label: String },
     /// The harness is waiting out a retry backoff.
     Retry { attempt: u32 },
 }
@@ -44,6 +46,8 @@ impl Phase {
         let label = match self {
             Phase::Waiting => "waiting for model".to_owned(),
             Phase::Tool(name) => format!("running {name}"),
+            Phase::Subagent { active: 1, label } => format!("subagent {label}"),
+            Phase::Subagent { active, label } => format!("{active} subagents ({label})"),
             Phase::Retry { attempt } => format!("retrying (attempt {attempt})"),
         };
         if label.chars().count() <= MAX_LABEL {
@@ -72,6 +76,7 @@ pub struct IndicatorState {
     line_open: bool,
     broke_line: bool,
     running_tools: Vec<String>,
+    running_subagents: Vec<(String, String)>,
 }
 
 impl IndicatorState {
@@ -88,6 +93,7 @@ impl IndicatorState {
             line_open: false,
             broke_line: false,
             running_tools: Vec::new(),
+            running_subagents: Vec::new(),
         }
     }
 
@@ -102,6 +108,7 @@ impl IndicatorState {
         self.line_open = false;
         self.broke_line = false;
         self.running_tools.clear();
+        self.running_subagents.clear();
     }
 
     /// Records that a new model request opened, including a retry's attempt.
@@ -129,11 +136,42 @@ impl IndicatorState {
         if let Some(index) = self.running_tools.iter().position(|active| active == name) {
             self.running_tools.remove(index);
         }
-        self.phase = match self.running_tools.last() {
+        self.phase = self.active_phase();
+        self.last_activity = now;
+    }
+
+    /// Records a child subagent that started running.
+    pub fn subagent_started(&mut self, id: &str, agent: &str, now: Instant) {
+        self.running_subagents
+            .push((id.to_owned(), agent.to_owned()));
+        self.phase = self.active_phase();
+        self.last_activity = now;
+    }
+
+    /// Records a child subagent that finished.
+    pub fn subagent_finished(&mut self, id: &str, now: Instant) {
+        if let Some(index) = self
+            .running_subagents
+            .iter()
+            .position(|(active_id, _)| active_id == id)
+        {
+            self.running_subagents.remove(index);
+        }
+        self.phase = self.active_phase();
+        self.last_activity = now;
+    }
+
+    fn active_phase(&self) -> Phase {
+        if let Some((_, label)) = self.running_subagents.last() {
+            return Phase::Subagent {
+                active: self.running_subagents.len(),
+                label: label.clone(),
+            };
+        }
+        match self.running_tools.last() {
             Some(name) => Phase::Tool(name.clone()),
             None => Phase::Waiting,
-        };
-        self.last_activity = now;
+        }
     }
 
     /// Records the text that was just written to stdout.
@@ -361,6 +399,18 @@ impl Indicator {
     /// Records a tool result, staying on a sibling that is still running.
     pub fn tool_finished(&self, name: &str) {
         self.inner.lock().tool_finished(name, Instant::now());
+    }
+
+    /// Records a child subagent that started running.
+    pub fn subagent_started(&self, id: &str, agent: &str) {
+        self.inner
+            .lock()
+            .subagent_started(id, agent, Instant::now());
+    }
+
+    /// Records a child subagent that finished running.
+    pub fn subagent_finished(&self, id: &str) {
+        self.inner.lock().subagent_finished(id, Instant::now());
     }
 
     /// Writes a text delta to stdout, clearing the line first.
@@ -600,6 +650,28 @@ mod tests {
         state.tool_finished("glob", start);
         let line = state.tick(start + QUIET_AFTER + TICK).unwrap();
         assert!(line.contains("waiting for model"), "{line:?}");
+    }
+
+    #[test]
+    fn subagent_phase_tracks_active_subagents_and_restores_previous_phase() {
+        let start = Instant::now();
+        let mut state = state_at(start);
+        state.tool_started("agent", start);
+        state.subagent_started("sa-001", "explore", start);
+        let line = state.tick(start + QUIET_AFTER).unwrap();
+        assert!(line.contains("subagent explore"), "{line:?}");
+
+        state.subagent_started("sa-002", "worker", start + QUIET_AFTER);
+        let line = state.tick(start + QUIET_AFTER + TICK).unwrap();
+        assert!(line.contains("2 subagents (worker)"), "{line:?}");
+
+        state.subagent_finished("sa-002", start + QUIET_AFTER + TICK);
+        let line = state.tick(start + QUIET_AFTER + TICK * 2).unwrap();
+        assert!(line.contains("subagent explore"), "{line:?}");
+
+        state.subagent_finished("sa-001", start + QUIET_AFTER + TICK * 2);
+        let line = state.tick(start + QUIET_AFTER + TICK * 3).unwrap();
+        assert!(line.contains("running agent"), "{line:?}");
     }
 
     #[test]

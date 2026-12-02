@@ -348,3 +348,307 @@ async fn chat_prefers_an_environment_key_over_a_stored_value() {
         Some("Bearer sk-test-cli-env-wins")
     );
 }
+
+async fn spawn_mock_oauth_endpoint(
+    responses: Vec<(&'static str, String)>,
+) -> (String, tokio::sync::mpsc::Receiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind oauth mock");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+
+    tokio::spawn(async move {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = val.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned()).await;
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}"), rx)
+}
+
+#[tokio::test]
+async fn auth_login_grok_pkce_stores_oauth_tokens_and_powers_chat() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let (oauth_url, mut oauth_requests) = spawn_mock_oauth_endpoint(vec![(
+        "200 OK",
+        r#"{"access_token":"cli-oauth-access-token","refresh_token":"cli-oauth-refresh-token","expires_in":3600,"token_type":"Bearer"}"#.to_owned(),
+    )])
+    .await;
+
+    let credentials = tempfile::tempdir().expect("credentials dir");
+    let cred_path = credentials.path().join("credentials.json");
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "auth",
+            "login",
+            "grok",
+            "--no-browser",
+            "--client-id",
+            "test-cli-client",
+        ])
+        .env("KEEL_CREDENTIALS", &cred_path)
+        .env(
+            "KEEL_GROK_OAUTH_AUTHORIZE_URL",
+            "https://auth.example.test/oauth2/authorize",
+        )
+        .env(
+            "KEEL_GROK_OAUTH_TOKEN_URL",
+            format!("{oauth_url}/oauth2/token"),
+        )
+        .env("KEEL_GROK_OAUTH_PORT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn keel auth login");
+
+    let stderr = child.stderr.take().expect("stderr");
+    let mut lines = BufReader::new(stderr).lines();
+    let mut stderr_log = String::new();
+    let mut authorize_url = None;
+
+    while let Some(line) = lines.next_line().await.expect("read stderr") {
+        stderr_log.push_str(&line);
+        stderr_log.push('\n');
+        let trimmed = line.trim();
+        if trimmed.starts_with("https://auth.example.test/oauth2/authorize?") {
+            authorize_url = Some(trimmed.to_owned());
+            break;
+        }
+    }
+
+    let auth_url = authorize_url.unwrap_or_else(|| panic!("no authorize URL in:\n{stderr_log}"));
+    let query = auth_url.split_once('?').expect("query").1;
+    let mut redirect_uri_encoded = None;
+    let mut state = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "redirect_uri" => redirect_uri_encoded = Some(v),
+                "state" => state = Some(v),
+                _ => {}
+            }
+        }
+    }
+    let port: u16 = redirect_uri_encoded
+        .expect("redirect_uri")
+        .strip_prefix("http%3A%2F%2F127.0.0.1%3A")
+        .and_then(|s| s.strip_suffix("%2Fcallback"))
+        .expect("loopback redirect uri")
+        .parse()
+        .expect("port");
+    let state = state.expect("state");
+
+    // Simulate the browser hitting the local redirect callback after the user hits Allow.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect loopback callback");
+    let http_req = format!(
+        "GET /callback?code=cli-auth-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(http_req.as_bytes())
+        .await
+        .expect("send callback");
+    let mut cb_response = String::new();
+    stream
+        .read_to_string(&mut cb_response)
+        .await
+        .expect("read callback response");
+    assert!(cb_response.contains("200 OK"), "{cb_response}");
+    assert!(
+        cb_response.contains("Authentication complete"),
+        "{cb_response}"
+    );
+
+    while let Some(line) = lines.next_line().await.expect("drain stderr") {
+        stderr_log.push_str(&line);
+        stderr_log.push('\n');
+    }
+    let status = child.wait().await.expect("wait child");
+    assert!(status.success(), "{stderr_log}");
+    assert!(
+        stderr_log.contains("stored OAuth credential `grok`"),
+        "{stderr_log}"
+    );
+    assert!(
+        !stderr_log.contains("cli-oauth-access-token"),
+        "{stderr_log}"
+    );
+    assert!(
+        !stderr_log.contains("cli-oauth-refresh-token"),
+        "{stderr_log}"
+    );
+
+    let token_req = oauth_requests.recv().await.expect("token exchange req");
+    assert!(token_req.contains("grant_type=authorization_code"));
+    assert!(token_req.contains("client_id=test-cli-client"));
+    assert!(token_req.contains("code=cli-auth-code"));
+
+    // Verify `keel auth list` shows `grok`.
+    let list_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["auth", "list"])
+        .env("KEEL_CREDENTIALS", &cred_path)
+        .output()
+        .await
+        .expect("keel auth list");
+    assert!(list_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&list_out.stdout), "grok\n");
+
+    // Verify `keel chat grok/grok-3-mini` sends the stored OAuth access token.
+    let provider = FauxProvider::start(vec![Turn::sse(vec![
+        Chunk::text(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"grok oauth ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ),
+        Chunk::text("data: [DONE]\n\n"),
+    ])])
+    .await;
+    let data = tempfile::tempdir().expect("data dir");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+
+    let chat_out = tokio::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "chat",
+            "grok/grok-3-mini",
+            "--prompt",
+            "say hello",
+            "--yes",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+        ])
+        .env("KEEL_GROK_BASE_URL", provider.url())
+        .env("KEEL_CREDENTIALS", &cred_path)
+        .env("KEEL_DATA_DIR", data.path())
+        .env("KEEL_CATALOG", data.path().join("absent-catalog.toml"))
+        .env_remove("XAI_API_KEY")
+        .output()
+        .await
+        .expect("run keel chat grok");
+
+    let chat_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&chat_out.stdout),
+        String::from_utf8_lossy(&chat_out.stderr)
+    );
+    assert!(chat_out.status.success(), "{chat_text}");
+    assert!(chat_text.contains("grok oauth ok"), "{chat_text}");
+    assert!(!chat_text.contains("cli-oauth-access-token"), "{chat_text}");
+
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer cli-oauth-access-token")
+    );
+}
+
+#[tokio::test]
+async fn auth_login_grok_device_flow_stores_oauth_tokens() {
+    let (oauth_url, mut oauth_requests) = spawn_mock_oauth_endpoint(vec![
+        (
+            "200 OK",
+            r#"{"device_code":"dev-cli-1","user_code":"WXYZ-1234","verification_uri":"https://accounts.x.ai/device","expires_in":30,"interval":0}"#.to_owned(),
+        ),
+        (
+            "200 OK",
+            r#"{"access_token":"device-oauth-acc","refresh_token":"device-oauth-ref","expires_in":3600}"#.to_owned(),
+        ),
+    ])
+    .await;
+
+    let credentials = tempfile::tempdir().expect("credentials dir");
+    let cred_path = credentials.path().join("credentials.json");
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args(["auth", "login", "grok", "--device", "--no-browser"])
+        .env("KEEL_CREDENTIALS", &cred_path)
+        .env(
+            "KEEL_GROK_OAUTH_DEVICE_URL",
+            format!("{oauth_url}/oauth2/device/code"),
+        )
+        .env(
+            "KEEL_GROK_OAUTH_TOKEN_URL",
+            format!("{oauth_url}/oauth2/token"),
+        )
+        .output()
+        .await
+        .expect("keel auth login --device");
+
+    let combined = text(&output);
+    assert!(output.status.success(), "{combined}");
+    assert!(
+        combined.contains("https://accounts.x.ai/device"),
+        "{combined}"
+    );
+    assert!(combined.contains("WXYZ-1234"), "{combined}");
+    assert!(
+        combined.contains("stored OAuth credential `grok`"),
+        "{combined}"
+    );
+    assert!(!combined.contains("device-oauth-acc"), "{combined}");
+    assert!(!combined.contains("device-oauth-ref"), "{combined}");
+
+    let first_req = oauth_requests.recv().await.expect("device code req");
+    assert!(first_req.contains("/oauth2/device/code"));
+    let second_req = oauth_requests.recv().await.expect("token req");
+    assert!(second_req.contains("device_code=dev-cli-1"));
+}
+
+#[test]
+fn auth_login_rejects_unsupported_provider() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("credentials.json");
+    let mut command = keel(&path);
+    command.args(["auth", "login", "openai"]);
+    let output = run(command, "");
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("OAuth login is currently supported for `grok`"),
+        "{}",
+        text(&output)
+    );
+    assert!(!path.exists(), "nothing was written");
+}

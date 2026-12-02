@@ -7,10 +7,15 @@ use std::time::{Duration, Instant};
 
 use indicator::{Indicator, Phase};
 use keel_core::{
-    BudgetConfig, Harness, HookConfig, RunEvent, RunStop, Session, SkillCatalog, build_route,
+    AGENT_TOOL_NAME, AgentTool, BudgetConfig, Harness, HookConfig, ProjectInstructions, RunEvent,
+    RunStop, Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentEvent, ToolMode,
+    build_route,
 };
 use keel_llm_catalog::{Catalog, ModelSpec, Provider};
-use keel_llm_route::{Client, CredentialStore, RetryPolicy, StoreResolver};
+use keel_llm_route::{
+    Client, CredentialStore, DeviceCodePrompt, OAuthError, OAuthProviderConfig, RetryPolicy,
+    StoreResolver, default_http_client, login_device, login_pkce_or_paste,
+};
 use keel_llm_types::{
     CachePolicy, LlmEvent, MaxTokensField, Message, ProtocolId, ReplayTarget, Role,
     repair_transcript,
@@ -52,7 +57,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "route" => show_route(&args[1..]),
         "chat" => chat(&args[1..]).await,
         "sessions" => sessions(&args[1..]),
-        "auth" => auth(&args[1..]),
+        "auth" => auth(&args[1..]).await,
         "repair" => repair(&args[1..]),
         "help" | "-h" | "--help" => {
             print_help();
@@ -136,28 +141,33 @@ async fn list_tools(args: &[String]) -> Result<(), String> {
     let mut workspace_path = PathBuf::from(".");
     let mut mcp = false;
     let mut jobs = false;
+    let mut web = false;
     let mut plan = false;
+    let mut subagents = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--mcp" => mcp = true,
             "--jobs" => jobs = true,
+            "--web" => web = true,
             "--plan" => plan = true,
+            "--subagents" => subagents = true,
             "--workspace" | "-C" => {
                 index += 1;
                 workspace_path = PathBuf::from(args.get(index).ok_or(
-                    "usage: keel tools [--mcp] [--jobs] [--plan] [--workspace DIR]; --workspace needs a value",
+                    "usage: keel tools [--mcp] [--jobs] [--web] [--plan] [--subagents] [--workspace DIR]; --workspace needs a value",
                 )?);
             }
             other => {
                 return Err(format!(
-                    "unknown argument `{other}`; usage: keel tools [--mcp] [--jobs] [--plan] [--workspace DIR]"
+                    "unknown argument `{other}`; usage: keel tools [--mcp] [--jobs] [--web] [--plan] [--subagents] [--workspace DIR]"
                 ));
             }
         }
         index += 1;
     }
     let plan = plan_requested(plan);
+    let subagents = subagents_requested(subagents);
     let workspace = Workspace::open(&workspace_path).map_err(|error| error.to_string())?;
     let mut registry = builtin::registry();
     #[cfg(unix)]
@@ -171,6 +181,9 @@ async fn list_tools(args: &[String]) -> Result<(), String> {
                 .to_owned(),
         );
     }
+    if web_requested(web) {
+        register_web_tools(&mut registry);
+    }
     let builtins: std::collections::BTreeSet<String> = registry
         .names()
         .iter()
@@ -178,6 +191,16 @@ async fn list_tools(args: &[String]) -> Result<(), String> {
         .collect();
     let skills = SkillCatalog::discover(workspace.root());
     skills.register(&mut registry);
+    let subagent_catalog = if subagents {
+        let discovered = SubagentCatalog::discover(workspace.root());
+        for warning in discovered.warnings() {
+            eprintln!("keel: warning: {warning}");
+        }
+        registry.register(AgentTool::preview(discovered.clone()));
+        Some(discovered)
+    } else {
+        None
+    };
     add_mcp_tools(&mut registry, workspace.root(), mcp_requested(mcp)).await;
 
     println!(
@@ -194,6 +217,8 @@ async fn list_tools(args: &[String]) -> Result<(), String> {
             "builtin"
         } else if name == "skill" {
             "skill"
+        } else if name == AGENT_TOOL_NAME {
+            "subagent"
         } else {
             "mcp"
         };
@@ -214,6 +239,15 @@ async fn list_tools(args: &[String]) -> Result<(), String> {
     );
     #[cfg(unix)]
     println!("`jobs` is Unix-only and opt-in; `--jobs` or KEEL_JOBS=1 registers it.");
+    println!(
+        "`web_search` and `web_fetch` are opt-in; `--web` or KEEL_WEB=1 registers them (`web_search` uses `TAVILY_API_KEY`, `keel auth set tavily`, or `KEEL_TAVILY_BASE_URL`)."
+    );
+    if let Some(catalog) = subagent_catalog {
+        println!(
+            "`agent` subagents (opt-in via `--subagents` or KEEL_SUBAGENTS=1): {}.",
+            catalog.names().join(", ")
+        );
+    }
     Ok(())
 }
 
@@ -227,6 +261,20 @@ fn hooks_requested(flag: bool) -> bool {
 
 fn jobs_requested(flag: bool) -> bool {
     flag || env_flag("KEEL_JOBS")
+}
+
+fn web_requested(flag: bool) -> bool {
+    flag || env_flag("KEEL_WEB")
+}
+
+fn register_web_tools(registry: &mut ToolRegistry) {
+    let resolver: keel_tools::builtin::web_search::KeyResolver = Arc::new(|| {
+        CredentialStore::discover()
+            .ok()
+            .and_then(|store| store.get("tavily").ok().flatten())
+    });
+    registry.register(keel_tools::builtin::web_search::WebSearchTool::with_key_resolver(resolver));
+    registry.register(keel_tools::builtin::web_fetch::WebFetchTool::new());
 }
 
 fn sandbox_requested(flag: Option<bool>) -> bool {
@@ -247,6 +295,29 @@ fn sandbox_requested(flag: Option<bool>) -> bool {
 
 fn plan_requested(flag: bool) -> bool {
     flag || env_flag("KEEL_PLAN")
+}
+
+fn subagents_requested(flag: bool) -> bool {
+    flag || env_flag("KEEL_SUBAGENTS")
+}
+
+fn instructions_disabled(flag: bool) -> bool {
+    flag || env_flag("KEEL_NO_INSTRUCTIONS")
+}
+
+fn max_subagent_depth_from_env() -> Result<Option<usize>, String> {
+    match std::env::var("KEEL_SUBAGENT_MAX_DEPTH") {
+        Ok(value) => {
+            let depth: usize = value.trim().parse().map_err(|_| {
+                format!("KEEL_SUBAGENT_MAX_DEPTH must be a non-negative integer, got `{value}`")
+            })?;
+            Ok(Some(depth))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("KEEL_SUBAGENT_MAX_DEPTH is not valid UTF-8".to_owned())
+        }
+    }
 }
 
 fn env_flag(name: &str) -> bool {
@@ -319,16 +390,266 @@ fn load_hooks(workspace: &std::path::Path, enable: bool) -> HookConfig {
     loaded
 }
 
-fn auth(args: &[String]) -> Result<(), String> {
+async fn auth(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("set") => auth_set(&args[1..]),
+        Some("login") => auth_login(&args[1..]).await,
         Some("remove" | "rm") => auth_remove(&args[1..]),
         Some("list" | "ls") => auth_list(&args[1..]),
         Some(other) => Err(format!(
-            "unknown auth command `{other}`; usage: keel auth set <key> | remove <key> | list"
+            "unknown auth command `{other}`; usage: keel auth set <key> | login <provider> [--device] [--client-id ID] [--no-browser] | remove <key> | list"
         )),
-        None => Err("usage: keel auth set <key> | remove <key> | list".to_owned()),
+        None => Err(
+            "usage: keel auth set <key> | login <provider> [--device] [--client-id ID] [--no-browser] | remove <key> | list"
+                .to_owned(),
+        ),
     }
+}
+
+async fn auth_login(args: &[String]) -> Result<(), String> {
+    let mut provider: Option<String> = None;
+    let mut device = false;
+    let mut no_browser = false;
+    let mut client_id_override: Option<String> = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--device" | "--device-code" | "--device-auth" => device = true,
+            "--no-browser" => no_browser = true,
+            "--client-id" => {
+                index += 1;
+                let value = args.get(index).ok_or(
+                    "usage: keel auth login <provider> [--device] [--client-id ID] [--no-browser]; --client-id needs a value",
+                )?;
+                if value.trim().is_empty() {
+                    return Err("--client-id must not be empty".to_owned());
+                }
+                client_id_override = Some(value.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag `{other}`; usage: keel auth login <provider> [--device] [--client-id ID] [--no-browser]"
+                ));
+            }
+            other => {
+                if provider.replace(other.to_owned()).is_some() {
+                    return Err(format!(
+                        "unexpected argument `{other}`; usage: keel auth login <provider> [--device] [--client-id ID] [--no-browser]"
+                    ));
+                }
+            }
+        }
+        index += 1;
+    }
+
+    let provider = provider
+        .ok_or("usage: keel auth login <provider> [--device] [--client-id ID] [--no-browser]")?;
+    let (store_key, mut config) = oauth_provider_config(&provider)?;
+    if let Some(client_id) = client_id_override {
+        config.client_id = client_id;
+    }
+
+    let store = CredentialStore::discover().map_err(|error| error.to_string())?;
+    let http = default_http_client().map_err(|error| error.to_string())?;
+
+    let use_device = device || config.authorize_url.is_empty() || (!no_browser && is_headless_unix());
+    if !device && !config.authorize_url.is_empty() && use_device {
+        eprintln!(
+            "keel: headless environment detected; using device authorization flow (pass --no-browser to force local callback)"
+        );
+    }
+
+    let tokens = if use_device {
+        login_device(&http, &config, |prompt| {
+            print_device_prompt(prompt, no_browser);
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    } else {
+        match login_pkce_or_paste(
+            &http,
+            &config,
+            Duration::from_secs(300),
+            |url| {
+                print_pkce_prompt(url, no_browser);
+            },
+            read_non_empty_stdin_line(),
+        )
+        .await
+        {
+            Ok(tokens) => tokens,
+            Err(OAuthError::Bind { port, source })
+                if !no_browser && config.device_authorize_url.is_some() =>
+            {
+                eprintln!(
+                    "keel: warning: could not bind 127.0.0.1:{port} ({source}); falling back to device authorization flow"
+                );
+                login_device(&http, &config, |prompt| {
+                    print_device_prompt(prompt, no_browser);
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+
+    store
+        .set_oauth(store_key, &tokens)
+        .map_err(|error| error.to_string())?;
+    eprintln!(
+        "keel: stored OAuth credential `{store_key}` in {}",
+        store.path().display()
+    );
+    Ok(())
+}
+
+fn oauth_provider_config(provider: &str) -> Result<(&'static str, OAuthProviderConfig), String> {
+    let normalized = provider.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "grok" | "xai" => {
+            let mut config = OAuthProviderConfig::grok();
+            if let Ok(client_id) = std::env::var("KEEL_GROK_CLIENT_ID")
+                && !client_id.trim().is_empty()
+            {
+                config.client_id = client_id;
+            }
+            if let Ok(authorize_url) = std::env::var("KEEL_GROK_OAUTH_AUTHORIZE_URL")
+                && !authorize_url.trim().is_empty()
+            {
+                config.authorize_url = authorize_url;
+            }
+            if let Ok(token_url) = std::env::var("KEEL_GROK_OAUTH_TOKEN_URL")
+                && !token_url.trim().is_empty()
+            {
+                config.token_url = token_url;
+            }
+            if let Ok(device_url) = std::env::var("KEEL_GROK_OAUTH_DEVICE_URL")
+                && !device_url.trim().is_empty()
+            {
+                config.device_authorize_url = Some(device_url);
+            }
+            if let Ok(port_raw) = std::env::var("KEEL_GROK_OAUTH_PORT")
+                && !port_raw.trim().is_empty()
+            {
+                let port: u16 = port_raw.trim().parse().map_err(|_| {
+                    format!("KEEL_GROK_OAUTH_PORT must be a TCP port number, got `{port_raw}`")
+                })?;
+                config.callback_port = if port == 0 { None } else { Some(port) };
+            }
+            Ok(("grok", config))
+        }
+        other => Err(format!(
+            "OAuth login is currently supported for `grok`, not `{other}`; use `keel auth set {other}` to store an API key"
+        )),
+    }
+}
+
+fn print_pkce_prompt(url: &str, no_browser: bool) {
+    if !no_browser {
+        eprintln!("keel: opening browser to authenticate with Grok (xAI)...");
+        if let Err(error) = open_browser(url) {
+            eprintln!("keel: warning: could not open browser automatically ({error})");
+        }
+    }
+    eprintln!("keel: if the browser does not open, visit:\n  {url}");
+    eprintln!(
+        "keel: waiting for browser redirect (or paste the authorization code / callback URL here and press Enter):"
+    );
+    let _ = io::stderr().flush();
+}
+
+async fn read_non_empty_stdin_line() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        let stdin = io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn print_device_prompt(prompt: &DeviceCodePrompt, no_browser: bool) {
+    let target_url = prompt
+        .verification_uri_complete
+        .as_deref()
+        .unwrap_or(&prompt.verification_uri);
+    eprintln!(
+        "keel: to authenticate with Grok (xAI), visit:\n  {}\nand enter code: {}",
+        prompt.verification_uri, prompt.user_code
+    );
+    if !no_browser {
+        let _ = open_browser(target_url);
+    }
+    let _ = io::stderr().flush();
+}
+
+fn is_headless_unix() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+        let has_wayland =
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+        !has_display && !has_wayland
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        false
+    }
+}
+
+fn open_browser(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("refusing to open non-HTTP URL".to_owned());
+    }
+
+    let mut command = {
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("open");
+            cmd.arg(url);
+            cmd
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = Command::new("rundll32");
+            cmd.args(["url.dll,FileProtocolHandler", url]);
+            cmd
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(url);
+            cmd
+        }
+    };
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn auth_set(args: &[String]) -> Result<(), String> {
@@ -503,11 +824,16 @@ struct ChatArgs {
     mcp: bool,
     hooks: bool,
     jobs: bool,
+    web: bool,
     sandbox: Option<bool>,
     plan: bool,
+    tool_mode: Option<ToolMode>,
+    subagents: bool,
+    max_subagent_depth: Option<usize>,
     max_turns: usize,
     max_attempts: u32,
     cache: Option<CachePolicy>,
+    no_instructions: bool,
     require_changes: bool,
     test_loop: bool,
     budget_discipline: bool,
@@ -528,11 +854,16 @@ impl Default for ChatArgs {
             mcp: false,
             hooks: false,
             jobs: false,
+            web: false,
             sandbox: None,
             plan: false,
+            tool_mode: None,
+            subagents: false,
+            max_subagent_depth: None,
             max_turns: 24,
             max_attempts: 3,
             cache: None,
+            no_instructions: false,
             require_changes: false,
             test_loop: false,
             budget_discipline: false,
@@ -600,6 +931,30 @@ fn cache_from_env() -> Result<Option<CachePolicy>, String> {
     }
 }
 
+fn parse_tool_mode(value: &str) -> Result<ToolMode, String> {
+    if value.eq_ignore_ascii_case("code") {
+        Ok(ToolMode::CodeV1)
+    } else if value.eq_ignore_ascii_case("direct") {
+        Ok(ToolMode::Direct)
+    } else {
+        Err(format!(
+            "--tool-mode expects `code` or `direct`, got `{value}`"
+        ))
+    }
+}
+
+fn tool_mode_from_env() -> Result<Option<ToolMode>, String> {
+    match std::env::var("KEEL_TOOL_MODE") {
+        Ok(value) => parse_tool_mode(&value)
+            .map(Some)
+            .map_err(|_| format!("KEEL_TOOL_MODE must be `code` or `direct`, got `{value}`")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("KEEL_TOOL_MODE is not valid UTF-8".to_owned())
+        }
+    }
+}
+
 async fn chat(args: &[String]) -> Result<(), String> {
     let mut chat = ChatArgs::default();
     let mut iter = args.iter();
@@ -656,13 +1011,29 @@ async fn chat(args: &[String]) -> Result<(), String> {
                     iter.next().ok_or("--cache needs a value")?,
                 )?);
             }
+            "--no-instructions" => chat.no_instructions = true,
             "--yes" | "-y" => chat.yes = true,
             "--mcp" => chat.mcp = true,
             "--hooks" => chat.hooks = true,
             "--jobs" => chat.jobs = true,
+            "--web" => chat.web = true,
             "--sandbox" => chat.sandbox = Some(true),
             "--no-sandbox" => chat.sandbox = Some(false),
             "--plan" => chat.plan = true,
+            "--tool-mode" => {
+                chat.tool_mode = Some(parse_tool_mode(
+                    iter.next().ok_or("--tool-mode expects direct or code")?,
+                )?);
+            }
+            "--subagents" => chat.subagents = true,
+            "--max-subagent-depth" => {
+                chat.max_subagent_depth = Some(
+                    iter.next()
+                        .ok_or("--max-subagent-depth needs a value")?
+                        .parse()
+                        .map_err(|_| "--max-subagent-depth must be a number".to_owned())?,
+                );
+            }
             "--require-changes" => chat.require_changes = true,
             "--test-loop" => chat.test_loop = true,
             "--budget-discipline" => chat.budget_discipline = true,
@@ -683,7 +1054,7 @@ async fn chat(args: &[String]) -> Result<(), String> {
     let plan_mode = plan_requested(chat.plan);
     if chat.target.is_empty() && chat.resume.is_none() {
         return Err(
-            "usage: keel chat <provider>/<model> | --resume last|<id> [--prompt TEXT] [--workspace DIR] [--mcp] [--hooks] [--jobs] [--sandbox | --no-sandbox] [--plan] [--cache auto|none] [--require-changes] [--test-loop] [--budget-discipline] [--expect-tests] [--yes]"
+            "usage: keel chat <provider>/<model> | --resume last|<id> [--prompt TEXT] [--workspace DIR] [--mcp] [--hooks] [--jobs] [--web] [--sandbox | --no-sandbox] [--plan] [--cache auto|none] [--require-changes] [--test-loop] [--budget-discipline] [--expect-tests] [--yes]"
                 .to_owned(),
         );
     }
@@ -707,8 +1078,17 @@ async fn chat(args: &[String]) -> Result<(), String> {
         Some(cache) => Some(cache),
         None => cache_from_env()?,
     };
+    let requested_tool_mode = match chat.tool_mode {
+        Some(mode) => Some(mode),
+        None => tool_mode_from_env()?,
+    };
     let task_deadline = task_deadline_from_env()?;
     let budget = budget_config_from_args(&chat)?;
+    let max_subagent_depth = match chat.max_subagent_depth {
+        Some(depth) => Some(depth),
+        None => max_subagent_depth_from_env()?,
+    };
+    let subagents_enabled = subagents_requested(chat.subagents);
 
     let catalog = load_catalog();
     let workspace = Workspace::open(&chat.workspace).map_err(|error| error.to_string())?;
@@ -725,6 +1105,9 @@ async fn chat(args: &[String]) -> Result<(), String> {
             "--jobs is only supported on Unix; the one-shot `bash` tool is still available"
                 .to_owned(),
         );
+    }
+    if web_requested(chat.web) {
+        register_web_tools(&mut registry);
     }
     let mcp_requested = mcp_requested(chat.mcp);
     let skills = SkillCatalog::discover(workspace.root());
@@ -783,6 +1166,13 @@ async fn chat(args: &[String]) -> Result<(), String> {
     } else {
         "startup"
     };
+    let tool_mode = match requested_tool_mode {
+        Some(mode) => mode,
+        None => match &resumed {
+            Some(meta) => meta.tool_mode.unwrap_or(ToolMode::Direct),
+            None => ToolMode::CodeV1,
+        },
+    };
     let (mut session, log, session_id) = match resumed {
         Some(meta) => {
             let session_id = meta.id.clone();
@@ -795,6 +1185,7 @@ async fn chat(args: &[String]) -> Result<(), String> {
             if let Some(memory) = working_memory {
                 session.restore_working_memory(memory);
             }
+            session.restore_script_facts(log.pending_script_facts().clone());
             // Resume starts from the recorded prompt, not from the default, so
             // the default is never prepended twice. `Session::new` already set
             // the default; the stored header wins, including `None` for a
@@ -822,6 +1213,30 @@ async fn chat(args: &[String]) -> Result<(), String> {
         None => {
             let cache = requested_cache.clone().unwrap_or_default();
             let mut session = Session::new(route, client).with_cache(cache);
+            if !instructions_disabled(chat.no_instructions) {
+                let instructions = ProjectInstructions::discover(&workspace_root);
+                for warning in instructions.warnings() {
+                    eprintln!("keel: warning: {warning}");
+                }
+                if !instructions.is_empty() {
+                    let names: Vec<String> = instructions
+                        .files()
+                        .iter()
+                        .map(|file| {
+                            file.path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| file.path.display().to_string())
+                        })
+                        .collect();
+                    eprintln!(
+                        "keel: loaded {} instruction file(s) ({})",
+                        instructions.len(),
+                        names.join(", ")
+                    );
+                    session = session.with_project_instructions(&instructions);
+                }
+            }
             if let Some(system) = &chat.system {
                 session = session.with_system(system.clone());
             }
@@ -849,7 +1264,8 @@ async fn chat(args: &[String]) -> Result<(), String> {
             .system(session.system.clone())
             .max_output_tokens(session.max_output_tokens)
             .temperature(session.temperature)
-            .cache(Some(session.cache.clone()));
+            .cache(Some(session.cache.clone()))
+            .tool_mode(tool_mode);
             let log = Arc::new(
                 keel_core::store::SessionLog::create(&directory, &meta)
                     .map_err(|error| error.to_string())?,
@@ -898,9 +1314,24 @@ async fn chat(args: &[String]) -> Result<(), String> {
         .with_session_state(log.clone())
         .with_skills(skills)
         .with_hooks(hooks)
-        .with_hook_context(session_id, hook_source)
+        .with_hook_context(session_id.clone(), hook_source)
         .with_sandbox(sandbox_enabled)
-        .with_plan_mode(plan_mode);
+        .with_plan_mode(plan_mode)
+        .with_tool_mode(tool_mode);
+    if subagents_enabled {
+        let subagent_catalog = SubagentCatalog::discover(&workspace_root);
+        for warning in subagent_catalog.warnings() {
+            eprintln!("keel: warning: {warning}");
+        }
+        let mut config = SubagentConfig::new(subagent_catalog)
+            .with_model_catalog(Arc::new(catalog.clone()))
+            .with_log_dir(log.subagent_dir())
+            .with_worktree_dir(data.join("worktrees").join(&session_id));
+        if let Some(depth) = max_subagent_depth {
+            config = config.with_max_depth(depth);
+        }
+        harness = harness.with_subagents(config);
+    }
     if chat.test_loop {
         harness = harness.with_test_loop();
     }
@@ -1399,6 +1830,87 @@ async fn run_turn(
                         indicator.set_phase(Phase::Waiting);
                     }
                 }
+                RunEvent::Subagent(subagent_event) => match subagent_event {
+                    SubagentEvent::Started {
+                        id,
+                        agent,
+                        description,
+                        model,
+                        resumed,
+                        worktree,
+                        ..
+                    } => {
+                        if wrote_text {
+                            wrote_text = false;
+                            if !check_output_write(
+                                &mut write_error,
+                                "stdout",
+                                indicator.end_text_line(),
+                                || cancel.cancel(),
+                            ) {
+                                return;
+                            }
+                        }
+                        let verb = if *resumed { "resumed" } else { "started" };
+                        let wt = worktree
+                            .as_ref()
+                            .map(|path| format!(" [worktree {}]", path.display()))
+                            .unwrap_or_default();
+                        if check_output_write(
+                            &mut write_error,
+                            "stderr",
+                            indicator.stderr_line(format_args!(
+                                "[subagent:{id}/{agent}] {verb} ({model}): {description}{wt}"
+                            )),
+                            || cancel.cancel(),
+                        ) {
+                            indicator.subagent_started(id, agent);
+                        }
+                    }
+                    SubagentEvent::ToolStarted {
+                        id,
+                        agent,
+                        tool,
+                        summary,
+                        ..
+                    } => {
+                        check_output_write(
+                            &mut write_error,
+                            "stderr",
+                            indicator.stderr_line(format_args!(
+                                "  [subagent:{id}/{agent}] tool {tool}: {summary}"
+                            )),
+                            || cancel.cancel(),
+                        );
+                    }
+                    SubagentEvent::Finished {
+                        id,
+                        agent,
+                        stop,
+                        turns,
+                        usage,
+                        duration_ms,
+                        ..
+                    } => {
+                        if check_output_write(
+                            &mut write_error,
+                            "stderr",
+                            indicator.stderr_line(format_args!(
+                                "[subagent:{id}/{agent}] finished ({}, {turns} turns, in {} out {}, {duration_ms}ms)",
+                                stop.as_str(),
+                                usage.input_tokens,
+                                usage.output_tokens
+                            )),
+                            || cancel.cancel(),
+                        ) {
+                            indicator.subagent_finished(id);
+                        }
+                    }
+                    SubagentEvent::TextDelta { .. }
+                    | SubagentEvent::ReasoningDelta { .. }
+                    | SubagentEvent::ToolFinished { .. }
+                    | SubagentEvent::TurnFinished { .. } => {}
+                },
                 _ => {}
             }
         })
@@ -1421,6 +1933,13 @@ async fn run_turn(
                     side_usage.input_tokens, side_usage.output_tokens
                 ));
             }
+            let subagent_side = harness.take_subagent_usage();
+            if !subagent_side.is_zero() {
+                let _ = indicator.stderr_line(format_args!(
+                    "[subagent] usage paid before the run failed: in {} out {}",
+                    subagent_side.input_tokens, subagent_side.output_tokens
+                ));
+            }
             indicator.finish();
             return Err(error.to_string());
         }
@@ -1439,35 +1958,32 @@ async fn run_turn(
 
     let usage = outcome.usage;
     let compaction_usage = outcome.compaction_usage;
-    if compaction_usage.is_zero() {
-        finish_write(
-            "stdout",
-            indicator.stdout_line(format_args!(
-                "[{}] turns {} in {} out {} cache read {} write {}",
-                stop_label(outcome.stop),
-                outcome.turns,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_tokens,
-                usage.cache_write_tokens
-            )),
-        )?;
-    } else {
-        finish_write(
-            "stdout",
-            indicator.stdout_line(format_args!(
-                "[{}] turns {} in {} out {} cache read {} write {} | compact in {} out {}",
-                stop_label(outcome.stop),
-                outcome.turns,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.cache_read_tokens,
-                usage.cache_write_tokens,
-                compaction_usage.input_tokens,
-                compaction_usage.output_tokens
-            )),
-        )?;
+    let subagent_usage = outcome.subagent_usage;
+    let mut summary_line = format!(
+        "[{}] turns {} in {} out {} cache read {} write {}",
+        stop_label(outcome.stop),
+        outcome.turns,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens
+    );
+    if !compaction_usage.is_zero() {
+        summary_line.push_str(&format!(
+            " | compact in {} out {}",
+            compaction_usage.input_tokens, compaction_usage.output_tokens
+        ));
     }
+    if !subagent_usage.is_zero() {
+        summary_line.push_str(&format!(
+            " | subagents in {} out {}",
+            subagent_usage.input_tokens, subagent_usage.output_tokens
+        ));
+    }
+    finish_write(
+        "stdout",
+        indicator.stdout_line(format_args!("{summary_line}")),
+    )?;
 
     if harness.budget_config().is_enabled() {
         let progress = &outcome.progress;
@@ -1641,18 +2157,19 @@ fn print_help() {
 usage:
   keel providers
   keel models [provider]
-  keel tools [--mcp] [--jobs] [--plan] [--workspace DIR]
+  keel tools [--mcp] [--jobs] [--web] [--plan] [--subagents] [--workspace DIR]
   keel route <provider>/<model> [--workspace DIR]
   keel chat <provider>/<model> [--resume last|ID]
                                   [--prompt TEXT] [--system APPEND]
-                                  [--workspace DIR] [--mcp] [--hooks] [--jobs] [--sandbox | --no-sandbox] [--plan]
-                                  [--cache auto|none]
+                                  [--workspace DIR] [--mcp] [--hooks] [--jobs] [--web] [--subagents] [--max-subagent-depth N] [--sandbox | --no-sandbox] [--plan]
+                                  [--cache auto|none] [--no-instructions]
                                   [--max-turns N] [--max-attempts N]
-                                  [--require-changes] [--test-loop]
+                                  [--require-changes] [--test-loop] [--tool-mode code|direct]
                                   [--budget-discipline] [--expect-tests]
                                   [--max-tokens N] [--temperature F] [--yes]
   keel sessions [--project DIR] [ID]
   keel auth set <key>
+  keel auth login <provider> [--device] [--client-id ID] [--no-browser]
   keel auth remove <key>
   keel auth list
   keel repair <messages.json> <provider>/<model>
@@ -1661,9 +2178,13 @@ usage:
 chat:
   Tools run in the workspace (default: the current directory). Every tool call
   asks for permission unless --yes is passed. `search` needs the `rg` binary.
-  Every session starts with keel's default system prompt; --system APPEND adds
-  your text after it instead of replacing it. A resumed session keeps the prompt
-  recorded in its header, and --system appends to that. Skills are directories
+  Every session starts with keel's default system prompt, followed by any
+  discovered project/user instruction files (AGENTS.md, CLAUDE.md, KEEL.md and
+  *.local.md overrides under ~/.agents, ~/.claude, ~/.keel and from the git root
+  down to the workspace, capped at 32 KiB total; pass --no-instructions or set
+  KEEL_NO_INSTRUCTIONS=1 to skip them). --system APPEND adds your text after
+  that instead of replacing it. A resumed session keeps the prompt recorded in
+  its header, and --system appends to that. Skills are directories
   with a SKILL.md (name, description, body). Keel reads
   .claude/skills and .agents/skills in the workspace, then the same directories
   under your home directory. The prompt lists each skill's name and description
@@ -1774,10 +2295,13 @@ sandbox:
 auth:
   A credential is resolved from the environment first, then from the credential
   store. `keel auth set <key>` reads the secret from stdin, or prompts without
-  echo on a terminal; never pass it as an argument. `keel auth list` prints keys
-  only. The store lives at KEEL_CREDENTIALS when set, otherwise the platform
-  config directory; on Unix the file is 0600 inside a 0700 directory. The
-  catalog's store key is the provider id (`openai`, `anthropic`, ...).
+  echo on a terminal; never pass it as an argument. `keel auth login grok`
+  launches an OAuth 2.0 browser redirect (PKCE) flow (or `--device` for
+  headless terminals) and stores auto-refreshing OAuth tokens under key `grok`.
+  `keel auth list` prints keys only. The store lives at KEEL_CREDENTIALS when
+  set, otherwise the platform config directory; on Unix the file is 0600 inside
+  a 0700 directory. The catalog's store key is the provider id (`openai`,
+  `anthropic`, ...).
 
 environment:
   provider keys       OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENCODE_API_KEY,
@@ -1788,13 +2312,20 @@ environment:
   credential store    KEEL_CREDENTIALS (default: platform config directory)
   data directory      KEEL_DATA_DIR (default: the platform data directory)
   cache policy        KEEL_CACHE=auto|none (default: auto)
+  project instructions KEEL_NO_INSTRUCTIONS=1 (same as --no-instructions)
   stream idle bound   KEEL_STREAM_IDLE_TIMEOUT_SECS (default: 300; 0 disables)
   start MCP servers   KEEL_MCP=1 (same as --mcp)
   workspace hooks     KEEL_HOOKS=1 (same as --hooks)
   job table           KEEL_JOBS=1 (same as --jobs; Unix only)
+  web tools           KEEL_WEB=1 (same as --web; registers web_search and web_fetch)
+  web search key      TAVILY_API_KEY (or store under `tavily` via `keel auth set tavily`)
+  web search proxy    KEEL_TAVILY_BASE_URL (optional Tavily-compatible proxy endpoint)
   OS sandbox          KEEL_SANDBOX=0|1 (default: on for supported Unix hosts; --sandbox / --no-sandbox)
   strict OS sandbox   KEEL_SANDBOX_STRICT=1 (Linux: fail closed if user namespaces are blocked)
   plan mode           KEEL_PLAN=1 (same as --plan; read-only tools plus read-only/no-network bash)
+  tool mode           KEEL_TOOL_MODE=code|direct (default: code for new sessions; same as --tool-mode)
+  subagents           KEEL_SUBAGENTS=1 (same as --subagents; registers the `agent` delegation tool)
+  subagent depth      KEEL_SUBAGENT_MAX_DEPTH (default 1, capped at 3; same as --max-subagent-depth)
   job deadline        KEEL_TASK_DEADLINE_MS (Unix jobs; caps per-job timeouts
                       and stops the loop at the next turn boundary)
   stall thresholds    KEEL_STALL_NO_PROGRESS_TURNS (default 8; 0 disables)

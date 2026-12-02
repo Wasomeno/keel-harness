@@ -574,7 +574,58 @@ code 2. Keel blocks the tool on any non-zero exit, and the tool error includes
 the hook command. Exit 0 with `permissionDecision: "deny"` or
 `decision: "block"` also blocks. A non-zero `PostToolUse` cannot undo the tool;
 the result becomes an error that names the hook. Only synchronous command
-hooks run.
+hooks run. `SubagentStart` and `SubagentStop` follow the same command-hook
+contract around child subagent execution, matching on the subagent profile name.
+
+## Subagents
+
+`keel-core/src/subagent/` implements an opt-in orchestrator-worker subagent
+runtime behind the `agent` tool (`Harness::with_subagents`, CLI `--subagents` or
+`KEEL_SUBAGENTS=1`). It lives in `keel-core` rather than `keel-tools` so
+`keel-tools` stays model-blind and the one-way crate graph (D-002) is unchanged.
+
+**Built-in roles and discovery.** Four built-in profiles ship embedded in
+`keel-core`: `explore` (read-only codebase researcher), `plan` (read-only
+architect), `worker` (scoped read-write implementer), and `general`
+(open-ended read-write). `SubagentCatalog::discover` overlays custom agent
+definitions with deterministic precedence (later wins):
+`~/.codex/agents/*.toml`, `~/.claude/agents/*.md`, `~/.keel/agents/*.{md,toml}`,
+then the same three folders inside the workspace. Claude Code Markdown YAML
+frontmatter (`tools`, `disallowedTools`, `model`, `reasoning`, `maxTurns`,
+`readOnly`, `isolation`, `skills`) and Codex TOML (`developer_instructions`,
+`sandbox_mode`, `model`, `tools`, `isolation`) are both supported, with
+PascalCase tool names normalized onto keel's lowercase names.
+
+**Execution, parallelism and resume.** `AgentTool` declares
+`parallel_safe() = true` and `timeout() = None` (enforcing
+`min(parent_deadline, default_timeout)` internally while each inner tool keeps
+`ToolLimits::timeout`). Consecutive `agent` calls in a parent turn fan out
+concurrently through `Harness::run`'s batch runner, bounded by a tree-wide
+concurrency semaphore (`max_concurrent`, default 4). Non-worktree write
+subagents additionally serialize on a shared workspace write lock so parallel
+writes never collide. Each completed child keeps its `Session` snapshot in
+memory and persists its own JSONL log under `<parent>.subagents/<id>.jsonl`
+(log version 5 adds an auxiliary `subagent` summary record to the parent log),
+allowing the parent to continue any child with `resume: "<subagent_id>"`.
+
+**Non-escalation and isolation.** A child can never escalate capabilities beyond
+its parent: tools are filtered from the parent's configured registry, nesting is
+capped at `max_depth` (default `1`, ceiling `3`, stripping `agent` at max
+depth), parent `--plan` mode refuses write-capable subagents, read-only profiles
+run under `plan_mode = true` (confining `bash` to `SandboxMode::PlanReadOnly`
+when supported), parent `--sandbox` is always inherited, interactive `Ask`
+prompts tag the subagent id, and cancellation propagates through a child
+`CancellationToken`. Passing `isolation: "worktree"` checks out a locked,
+hardened git worktree under `KEEL_DATA_DIR/worktrees/...` (outside the user's
+repo); clean worktrees are removed automatically on finish while dirty
+worktrees are unlocked and reported with their path, branch and `diff --stat`.
+
+**Usage and live visibility.** Child token usage (including any child
+compaction summaries) accumulates into `RunOutcome::subagent_usage` rather than
+the parent's `usage` or message history, so child turns never skew the parent's
+compaction trigger. While a batch runs, `Harness::run` polls the subagent event
+channel alongside `run_batch` via `tokio::select!`, streaming
+`RunEvent::Subagent` lifecycle events live to the caller and CLI indicator.
 
 ## Tools
 

@@ -10,6 +10,8 @@ mod line_numbers;
 pub mod read;
 pub mod search;
 pub mod view_image;
+pub mod web_fetch;
+pub mod web_search;
 pub mod write;
 
 use crate::tool::ToolRegistry;

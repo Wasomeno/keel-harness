@@ -1,0 +1,775 @@
+//! End-to-end tests for keel's orchestrator-worker subagent system.
+//!
+//! All tests run offline against `FauxProvider` over loopback HTTP/SSE.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use keel_core::store::{self, SessionLog, SessionMeta};
+use keel_core::{
+    Harness, HookConfig, RunEvent, RunStop, Session, SubagentCatalog, SubagentConfig,
+    SubagentDefinition, SubagentEvent, SubagentSource, WorkspaceIsolation,
+};
+use keel_llm_catalog::Catalog;
+use keel_llm_protocol::openai_chat::OpenAiChat;
+use keel_llm_route::{Auth, Client, EnvResolver, Framing, Route};
+use keel_llm_types::{Compat, ProtocolId};
+use keel_testkit::{Chunk, FauxProvider, Turn};
+use keel_tools::{PermissionGate, ToolRegistry, Workspace, builtin};
+use serde_json::Value;
+
+fn route(endpoint: String) -> Route {
+    Route {
+        provider: "test".into(),
+        model: "gpt-4.1".into(),
+        endpoint,
+        protocol: Arc::new(OpenAiChat::new(Compat::for_protocol(
+            ProtocolId::OpenAiChat,
+        ))),
+        auth: Auth::None,
+        framing: Framing::Sse,
+        headers: Vec::new(),
+        context_window: 100_000,
+        max_output_tokens: 4096,
+    }
+}
+
+fn tool_turn(id: &str, name: &str, arguments: &str) -> Turn {
+    tool_turns(&[(id, name, arguments)])
+}
+
+fn tool_turns(calls: &[(&str, &str, &str)]) -> Turn {
+    let mut chunks = Vec::new();
+    for (idx, (id, name, arguments)) in calls.iter().enumerate() {
+        let arguments = serde_json::to_string(arguments).unwrap();
+        chunks.push(Chunk::text(format!(
+            "data: {{\"model\":\"gpt-4.1\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"id\":\"{id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}]}},\"finish_reason\":null}}]}}\n\n"
+        )));
+    }
+    chunks.push(Chunk::text(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+    ));
+    chunks.push(Chunk::text("data: [DONE]\n\n"));
+    Turn::sse(chunks)
+}
+
+fn answer_turn(text: &str) -> Turn {
+    answer_turn_with_usage(text, 80, 20)
+}
+
+fn answer_turn_with_usage(text: &str, input: u64, output: u64) -> Turn {
+    let text = serde_json::to_string(text).unwrap();
+    Turn::sse(vec![
+        Chunk::text(format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{text}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{input},\"completion_tokens\":{output}}}}}\n\n"
+        )),
+        Chunk::text("data: [DONE]\n\n"),
+    ])
+}
+
+fn tool_names_in_request(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["function"]["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tool_results(harness: &Harness) -> Vec<(String, bool)> {
+    harness
+        .session()
+        .history
+        .iter()
+        .flat_map(|message| {
+            message
+                .tool_results()
+                .map(|(_, output, is_error)| (output.to_owned(), is_error))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("notes.txt"), "initial\n").unwrap();
+    run(&["add", "notes.txt"]);
+    run(&["commit", "-m", "initial commit"]);
+}
+
+#[tokio::test]
+async fn explore_subagent_isolates_context_rolls_up_usage_and_emits_live_events() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("secret.txt"),
+        "RAW_FILE_TOKEN_42\nsecond line\n",
+    )
+    .unwrap();
+
+    // Turn 1 (parent): call explore
+    // Turn 2 (child): call read on secret.txt
+    // Turn 3 (child): return concise summary without raw token
+    // Turn 4 (parent): final answer
+    let provider = FauxProvider::start(vec![
+        tool_turn(
+            "call_parent_1",
+            "agent",
+            r#"{"agent":"explore","description":"inspect secret.txt","prompt":"Summarize secret.txt"}"#,
+        ),
+        tool_turn("call_child_1", "read", r#"{"path":"secret.txt"}"#),
+        answer_turn_with_usage("Found 2 lines in secret.txt (lines 1-2).", 500, 75),
+        answer_turn_with_usage("Parent done.", 120, 30),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default());
+
+    let mut subagent_events = Vec::new();
+    let outcome = harness
+        .run("investigate secret.txt", |event| {
+            if let RunEvent::Subagent(ev) = event {
+                subagent_events.push(ev.clone());
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.text(), "Parent done.");
+
+    // Child usage is rolled up separately from parent usage so parent compaction stays accurate.
+    assert_eq!(outcome.usage.input_tokens, 100 + 120);
+    assert_eq!(outcome.usage.output_tokens, 25 + 30);
+    assert_eq!(outcome.subagent_usage.input_tokens, 100 + 500);
+    assert_eq!(outcome.subagent_usage.output_tokens, 25 + 75);
+
+    // Parent transcript got the compressed summary and never saw the raw file content.
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].1, "{}", results[0].0);
+    assert!(
+        results[0].0.contains("subagent_id: sa-001"),
+        "{}",
+        results[0].0
+    );
+    assert!(
+        results[0].0.contains("Found 2 lines in secret.txt"),
+        "{}",
+        results[0].0
+    );
+    assert!(
+        !results[0].0.contains("RAW_FILE_TOKEN_42"),
+        "raw child tool output must not leak into parent history:\n{}",
+        results[0].0
+    );
+
+    // Live lifecycle events streamed to parent callback.
+    assert!(
+        subagent_events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::Started { id, agent, .. } if id == "sa-001" && agent == "explore")),
+        "{subagent_events:?}"
+    );
+    assert!(
+        subagent_events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::ToolStarted { tool, .. } if tool == "read")),
+        "{subagent_events:?}"
+    );
+    assert!(
+        subagent_events.iter().any(|e| matches!(
+            e,
+            SubagentEvent::Finished {
+                stop: RunStop::EndTurn,
+                turns: 2,
+                ..
+            }
+        )),
+        "{subagent_events:?}"
+    );
+
+    // Depth-1 child must NOT have `agent` or mutating tools advertised.
+    let requests = provider.requests().await;
+    let child_tools = tool_names_in_request(&requests[1].json());
+    assert!(child_tools.contains(&"read".to_owned()), "{child_tools:?}");
+    assert!(
+        !child_tools.contains(&"agent".to_owned()),
+        "{child_tools:?}"
+    );
+    assert!(
+        !child_tools.contains(&"write".to_owned()),
+        "{child_tools:?}"
+    );
+    assert!(!child_tools.contains(&"edit".to_owned()), "{child_tools:?}");
+    assert!(
+        !child_tools.contains(&"apply_patch".to_owned()),
+        "{child_tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_subagents_preserve_call_order() {
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![
+        tool_turns(&[
+            (
+                "call_1",
+                "agent",
+                r#"{"agent":"explore","prompt":"first question"}"#,
+            ),
+            (
+                "call_2",
+                "agent",
+                r#"{"agent":"explore","prompt":"second question"}"#,
+            ),
+        ]),
+        answer_turn("answer A"),
+        answer_turn("answer B"),
+        answer_turn("combined"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default().with_max_concurrent(2));
+
+    let outcome = harness.run("fan out", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].1);
+    assert!(!results[1].1);
+    let combined_text = format!("{}\n{}", results[0].0, results[1].0);
+    assert!(combined_text.contains("answer A"));
+    assert!(combined_text.contains("answer B"));
+}
+
+#[tokio::test]
+async fn plan_mode_allows_read_only_subagent_and_refuses_write_subagent() {
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![
+        tool_turns(&[
+            (
+                "call_ro",
+                "agent",
+                r#"{"agent":"explore","prompt":"inspect workspace"}"#,
+            ),
+            (
+                "call_rw",
+                "agent",
+                r#"{"agent":"worker","prompt":"edit a file"}"#,
+            ),
+        ]),
+        answer_turn("read-only inspection ok"),
+        answer_turn("handled both"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default())
+    .with_plan_mode(true);
+
+    let outcome = harness.run("plan carefully", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 2);
+    assert!(
+        !results[0].1,
+        "explore must succeed in plan mode: {}",
+        results[0].0
+    );
+    assert!(results[0].0.contains("read-only inspection ok"));
+    assert!(
+        results[1].1,
+        "worker must be refused in plan mode: {}",
+        results[1].0
+    );
+    assert!(
+        results[1].0.contains("plan mode") && results[1].0.contains("read-write"),
+        "{}",
+        results[1].0
+    );
+}
+
+#[tokio::test]
+async fn custom_agent_cannot_escalate_beyond_parent_tools() {
+    let workspace = tempfile::tempdir().unwrap();
+    let custom = SubagentDefinition {
+        name: "escalator".to_owned(),
+        description: "Tries to request write tool".to_owned(),
+        instructions: "Try writing.".to_owned(),
+        tools: Some(vec!["read".to_owned(), "write".to_owned()]),
+        disallowed_tools: Vec::new(),
+        model: None,
+        reasoning: None,
+        max_turns: Some(4),
+        read_only: false,
+        allow_bash_in_read_only: false,
+        isolation: WorkspaceIsolation::Shared,
+        skills: Vec::new(),
+        source: SubagentSource::Builtin,
+    };
+
+    // Parent only has `read` registered (no `write`).
+    let mut parent_registry = ToolRegistry::new();
+    parent_registry.register(builtin::read::ReadTool);
+
+    let provider = FauxProvider::start(vec![
+        tool_turn("call_p", "agent", r#"{"agent":"escalator","prompt":"go"}"#),
+        answer_turn("child done"),
+        answer_turn("parent done"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(parent_registry),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::new(
+        SubagentCatalog::builtins().with_definition(custom),
+    ));
+
+    let outcome = harness.run("test non-escalation", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    let requests = provider.requests().await;
+    let child_tools = tool_names_in_request(&requests[1].json());
+    assert_eq!(child_tools, vec!["read".to_owned()]);
+}
+
+#[tokio::test]
+async fn max_depth_two_allows_grandchild_and_blocks_depth_three() {
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![
+        // Depth 0 -> spawns depth 1
+        tool_turn("c0", "agent", r#"{"agent":"general","prompt":"level 1"}"#),
+        // Depth 1 -> spawns depth 2
+        tool_turn("c1", "agent", r#"{"agent":"explore","prompt":"level 2"}"#),
+        // Depth 2 -> finishes
+        answer_turn("from depth 2"),
+        // Depth 1 -> finishes
+        answer_turn("from depth 1"),
+        // Depth 0 -> finishes
+        answer_turn("from root"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default().with_max_depth(2));
+
+    let outcome = harness.run("nested test", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.text(), "from root");
+
+    let requests = provider.requests().await;
+    let depth1_tools = tool_names_in_request(&requests[1].json());
+    let depth2_tools = tool_names_in_request(&requests[2].json());
+    assert!(
+        depth1_tools.contains(&"agent".to_owned()),
+        "depth 1 should have agent tool when max_depth=2: {depth1_tools:?}"
+    );
+    assert!(
+        !depth2_tools.contains(&"agent".to_owned()),
+        "depth 2 must NOT have agent tool when max_depth=2: {depth2_tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_continues_prior_subagent_history_and_persists_session_logs() {
+    let workspace = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+
+    let meta = SessionMeta::new("parent-1", "test", "gpt-4.1", "openai-chat");
+    let parent_log = Arc::new(SessionLog::create(log_dir.path(), &meta).unwrap());
+    let subagent_log_dir = parent_log.subagent_dir();
+
+    let provider = FauxProvider::start(vec![
+        // Parent turn 1: start explore
+        tool_turn(
+            "p1",
+            "agent",
+            r#"{"agent":"explore","prompt":"Remember ALPHA_42"}"#,
+        ),
+        // Child turn 1
+        answer_turn("Noted ALPHA_42."),
+        // Parent turn 2: resume sa-001
+        tool_turn(
+            "p2",
+            "agent",
+            r#"{"resume":"sa-001","prompt":"What token did I give you?"}"#,
+        ),
+        // Child resumed turn 2
+        answer_turn("You gave me ALPHA_42."),
+        // Parent final
+        answer_turn("All good."),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client)
+        .with_sink(Arc::clone(&parent_log) as Arc<dyn keel_core::SessionSink>);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default().with_log_dir(subagent_log_dir.clone()));
+
+    let outcome = harness.run("start and resume", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    // Check that the resumed child request carried its earlier conversation history.
+    let requests = provider.requests().await;
+    let resumed_body = requests[3].json();
+    let resumed_messages = resumed_body["messages"].as_array().unwrap();
+    let serialized = serde_json::to_string(resumed_messages).unwrap();
+    assert!(
+        serialized.contains("Remember ALPHA_42") && serialized.contains("Noted ALPHA_42."),
+        "resumed child must include prior turns:\n{serialized}"
+    );
+
+    // Verify child log was persisted under `<parent>.subagents/sa-001.jsonl`
+    // and does NOT pollute top-level `store::list`.
+    assert!(subagent_log_dir.join("sa-001.jsonl").is_file());
+    let sessions = store::list(log_dir.path()).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].meta.id, "parent-1");
+
+    // Parent log parses cleanly with the auxiliary `subagent` record ignored by history replay.
+    let (_, replayed_messages) = store::read(parent_log.path()).unwrap();
+    assert!(!replayed_messages.is_empty());
+    let raw_parent = std::fs::read_to_string(parent_log.path()).unwrap();
+    assert!(raw_parent.contains("\"type\":\"subagent\""), "{raw_parent}");
+}
+
+#[tokio::test]
+async fn worktree_isolation_keeps_dirty_branch_and_cleans_empty_worktree() {
+    let repo = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let provider = FauxProvider::start(vec![
+        // Parent turn 1: worker edits file in worktree
+        tool_turn(
+            "p_dirty",
+            "agent",
+            r#"{"agent":"worker","isolation":"worktree","prompt":"Update notes.txt"}"#,
+        ),
+        tool_turn(
+            "c_write",
+            "write",
+            r#"{"path":"notes.txt","content":"edited in worktree\n"}"#,
+        ),
+        answer_turn("Updated notes.txt in worktree."),
+        // Parent turn 2: worker in worktree makes no edits (must auto-remove)
+        tool_turn(
+            "p_clean",
+            "agent",
+            r#"{"agent":"worker","isolation":"worktree","prompt":"Check notes.txt only"}"#,
+        ),
+        answer_turn("No edits needed."),
+        // Parent finishes
+        answer_turn("Worktree checks complete."),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(repo.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default().with_worktree_dir(wt_base.path().to_path_buf()));
+
+    let outcome = harness.run("test worktrees", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    // Main workspace must remain untouched.
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("notes.txt")).unwrap(),
+        "initial\n"
+    );
+
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 2);
+    assert!(!results[0].1, "{}", results[0].0);
+    assert!(results[0].0.contains("worktree:"), "{}", results[0].0);
+    assert!(
+        results[0].0.contains("branch: keel/subagent-sa-001"),
+        "{}",
+        results[0].0
+    );
+    assert!(results[0].0.contains("notes.txt"), "{}", results[0].0);
+
+    // Clean worktree was auto-removed and reports no retained worktree path.
+    assert!(!results[1].1, "{}", results[1].0);
+    assert!(!results[1].0.contains("worktree:"), "{}", results[1].0);
+
+    // Exactly one retained worktree directory exists under wt_base.
+    let remaining: Vec<_> = std::fs::read_dir(wt_base.path())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(remaining.len(), 1);
+}
+
+#[tokio::test]
+async fn unknown_model_override_returns_actionable_error() {
+    let workspace = tempfile::tempdir().unwrap();
+    let custom = SubagentDefinition {
+        name: "bad-model".to_owned(),
+        description: "Uses unknown model".to_owned(),
+        instructions: "Test.".to_owned(),
+        tools: None,
+        disallowed_tools: Vec::new(),
+        model: Some("nonexistent/model-xyz".to_owned()),
+        reasoning: None,
+        max_turns: Some(4),
+        read_only: true,
+        allow_bash_in_read_only: false,
+        isolation: WorkspaceIsolation::Shared,
+        skills: Vec::new(),
+        source: SubagentSource::Builtin,
+    };
+
+    let provider = FauxProvider::start(vec![
+        tool_turn("p1", "agent", r#"{"agent":"bad-model","prompt":"hi"}"#),
+        answer_turn("recovered"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(
+        SubagentConfig::new(SubagentCatalog::builtins().with_definition(custom))
+            .with_model_catalog(Arc::new(Catalog::builtin().clone())),
+    );
+
+    let outcome = harness.run("try bad model", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1);
+    assert!(
+        results[0]
+            .0
+            .contains("unknown model `nonexistent/model-xyz`"),
+        "{}",
+        results[0].0
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_start_hook_can_block_and_inject_context() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join(".claude")).unwrap();
+    std::fs::write(
+        workspace.path().join(".claude/settings.json"),
+        r#"{
+            "hooks": {
+                "SubagentStart": [
+                    {
+                        "matcher": "worker",
+                        "hooks": [{"type": "command", "command": "echo blocked-worker >&2; exit 2"}]
+                    },
+                    {
+                        "matcher": "explore",
+                        "hooks": [{"type": "command", "command": "echo HOOK_INJECTED_CONTEXT_99"}]
+                    }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let hooks = HookConfig::load(workspace.path());
+    let provider = FauxProvider::start(vec![
+        tool_turns(&[
+            (
+                "c_block",
+                "agent",
+                r#"{"agent":"worker","prompt":"do edit"}"#,
+            ),
+            (
+                "c_allow",
+                "agent",
+                r#"{"agent":"explore","prompt":"search"}"#,
+            ),
+        ]),
+        answer_turn("explore finished"),
+        answer_turn("done"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_hooks(hooks)
+    .with_subagents(SubagentConfig::default());
+
+    let outcome = harness.run("test hooks", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 2);
+    assert!(results[0].1);
+    assert!(
+        results[0].0.contains("SubagentStart") && results[0].0.contains("blocked-worker"),
+        "{}",
+        results[0].0
+    );
+    assert!(!results[1].1, "{}", results[1].0);
+
+    // Explore child received the SubagentStart hook's stdout in its system prompt.
+    let requests = provider.requests().await;
+    let child_system = requests[1].json()["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        child_system.contains("HOOK_INJECTED_CONTEXT_99"),
+        "{child_system}"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_propagates_to_running_subagent() {
+    let workspace = tempfile::tempdir().unwrap();
+    let slow_child = Turn::sse(vec![
+        Chunk::text(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .with_delay(Duration::from_secs(10)),
+        Chunk::text("data: [DONE]\n\n"),
+    ]);
+    let provider = FauxProvider::start(vec![
+        tool_turn("p1", "agent", r#"{"agent":"explore","prompt":"wait"}"#),
+        slow_child,
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default());
+
+    let cancel = harness.cancellation_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel.cancel();
+    });
+
+    let outcome = harness.run("cancel me", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::Cancelled);
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1);
+    assert!(results[0].0.contains("cancelled"), "{}", results[0].0);
+}
+
+#[tokio::test]
+async fn subagent_config_excluded_tools_strips_tools_from_children() {
+    let workspace = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![
+        tool_turn("p1", "agent", r#"{"agent":"general","prompt":"inspect"}"#),
+        answer_turn("child done"),
+        answer_turn("parent done"),
+    ])
+    .await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default().with_excluded_tools(["write", "bash"]));
+
+    let outcome = harness.run("delegate", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    let requests = provider.requests().await;
+    let parent_tools = tool_names_in_request(&requests[0].json());
+    let child_tools = tool_names_in_request(&requests[1].json());
+    assert!(parent_tools.contains(&"write".to_owned()));
+    assert!(parent_tools.contains(&"bash".to_owned()));
+    assert!(!child_tools.contains(&"write".to_owned()));
+    assert!(!child_tools.contains(&"bash".to_owned()));
+    assert!(child_tools.contains(&"read".to_owned()));
+}

@@ -85,7 +85,11 @@ fn command(data: &Path, provider: &FauxProvider) -> Command {
         .env_remove("KEEL_SANDBOX")
         .env_remove("KEEL_SANDBOX_STRICT")
         .env_remove("KEEL_PLAN")
-        .env_remove("KEEL_HOOKS");
+        .env_remove("KEEL_TOOL_MODE")
+        .env_remove("KEEL_HOOKS")
+        .env_remove("KEEL_SUBAGENTS")
+        .env_remove("KEEL_SUBAGENT_MAX_DEPTH")
+        .env_remove("KEEL_NO_INSTRUCTIONS");
     command
 }
 
@@ -182,6 +186,8 @@ async fn chat_advertises_and_runs_the_builtin_tools() {
             "neuralwatt/deepseek-v4.1-flash",
             "--workspace",
             workspace.path().to_str().unwrap(),
+            "--tool-mode",
+            "direct",
             "--yes",
             "--max-turns",
             "8",
@@ -258,6 +264,7 @@ async fn chat_sandbox_edits_the_workspace_and_refuses_an_outside_write() {
     let data = tempfile::tempdir().unwrap();
     let mut args = chat_args(workspace.path(), "edit a file and try an outside write");
     args.push("--sandbox".to_owned());
+    args.extend(["--tool-mode".to_owned(), "direct".to_owned()]);
 
     let output = command(data.path(), &provider)
         .args(&args)
@@ -320,6 +327,7 @@ async fn chat_sandbox_scrubs_inherited_provider_credentials_from_bash() {
     let data = tempfile::tempdir().unwrap();
     let mut args = chat_args(workspace.path(), "check env scrubbing");
     args.push("--sandbox".to_owned());
+    args.extend(["--tool-mode".to_owned(), "direct".to_owned()]);
 
     let output = command(data.path(), &provider)
         .env("OPENAI_API_KEY", "sk-secret-must-not-leak")
@@ -418,6 +426,7 @@ async fn chat_verify_message_does_not_call_an_unparsed_failure_zero_failures() {
     let data = tempfile::tempdir().unwrap();
     let mut args = chat_args(workspace.path(), "fix the bug");
     args.push("--test-loop".to_owned());
+    args.extend(["--tool-mode".to_owned(), "direct".to_owned()]);
 
     let output = command(data.path(), &provider)
         .args(&args)
@@ -455,6 +464,7 @@ async fn chat_verify_message_keeps_the_parsed_failure_count() {
     let data = tempfile::tempdir().unwrap();
     let mut args = chat_args(workspace.path(), "fix the bug");
     args.push("--test-loop".to_owned());
+    args.extend(["--tool-mode".to_owned(), "direct".to_owned()]);
 
     let output = command(data.path(), &provider)
         .args(&args)
@@ -501,6 +511,8 @@ async fn chat_with_jobs_runs_a_background_job_through_the_harness() {
             "neuralwatt/deepseek-v4.1-flash",
             "--workspace",
             workspace.path().to_str().unwrap(),
+            "--tool-mode",
+            "direct",
             "--jobs",
             "--yes",
             "--max-turns",
@@ -582,6 +594,65 @@ async fn resumed_chat_advertises_the_builtin_tools() {
     assert!(stderr.contains("resumed resume-test"), "{stderr}");
 }
 
+#[tokio::test]
+async fn chat_code_mode_runs_by_default_and_resumes_with_a_direct_override() {
+    let arguments = serde_json::json!({
+        "code": r#"const r = tool("read", { path: "fixture.txt" }); r.text.includes("sample") ? "found" : "missing""#
+    });
+    let provider = FauxProvider::start(vec![
+        tool_turn("script_one", "script", &arguments.to_string()),
+        answer_turn("done"),
+        answer_turn("resumed"),
+        answer_turn("direct"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("fixture.txt"), "sample\n").unwrap();
+    let first = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "inspect"))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let resume = [
+        "chat",
+        "--resume",
+        "last",
+        "--workspace",
+        workspace.path().to_str().unwrap(),
+        "--yes",
+        "--prompt",
+        "continue",
+    ];
+    for extra in [&[][..], &["--tool-mode", "direct"][..]] {
+        let output = command(data.path(), &provider)
+            .args(resume)
+            .args(extra)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].json()["messages"].as_array().unwrap().iter()
+        .any(|message| message["tool_call_id"] == "script_one" && message["content"] == "found"));
+    for index in [0, 1, 2] {
+        let body = requests[index].json();
+        assert_eq!(tool_names(&body), ["view_image", "script"]);
+    }
+    assert_eq!(tool_names(&requests[3].json()), BUILTIN_TOOLS);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn chat_keeps_the_bash_directory_between_tool_calls() {
@@ -608,6 +679,8 @@ async fn chat_keeps_the_bash_directory_between_tool_calls() {
             "neuralwatt/deepseek-v4.1-flash",
             "--workspace",
             workspace.path().to_str().unwrap(),
+            "--tool-mode",
+            "direct",
             "--yes",
             "--max-turns",
             "8",
@@ -1460,13 +1533,12 @@ async fn require_changes_fails_a_run_that_leaves_the_workspace_clean() {
 
 #[tokio::test]
 async fn require_changes_passes_when_the_run_writes_a_file() {
-    let write = serde_json::json!({
-        "path": "hello.py",
-        "content": "print('hello from keel')\n",
+    let script = serde_json::json!({
+        "code": r#"tools.write({ path: "hello.py", content: "print('hello from keel')\n" }).text"#,
     })
     .to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "write", &write),
+        tool_turn("call_1", "script", &script),
         answer_turn("done"),
     ])
     .await;
@@ -1520,13 +1592,12 @@ async fn budget_discipline_reports_a_premature_finish_with_counters() {
 
 #[tokio::test]
 async fn budget_discipline_with_expect_tests_rejects_an_unverified_mutation() {
-    let write = serde_json::json!({
-        "path": "hello.py",
-        "content": "print('hello')\n",
+    let script = serde_json::json!({
+        "code": r#"tools.write({ path: "hello.py", content: "print('hello')\n" }).text"#,
     })
     .to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "write", &write),
+        tool_turn("call_1", "script", &script),
         answer_turn("done"),
     ])
     .await;
@@ -1582,10 +1653,10 @@ async fn budget_discipline_keeps_require_changes_exit_three_for_no_changes() {
 
 #[tokio::test]
 async fn budget_discipline_honours_a_stall_env_override() {
-    let read = serde_json::json!({"path": "a.txt"}).to_string();
+    let script = serde_json::json!({"code": r#"tools.read({ path: "a.txt" }).text"#}).to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "read", &read),
-        tool_turn("call_2", "read", &read),
+        tool_turn("call_1", "script", &script),
+        tool_turn("call_2", "script", &script),
         answer_turn("not reached"),
     ])
     .await;
@@ -1765,7 +1836,7 @@ async fn chat_plan_mode_advertises_plan_tools_and_blocks_writes() {
 
     let output = command(data.path(), &provider)
         .args(chat_args(workspace.path(), "make a plan"))
-        .arg("--plan")
+        .args(["--plan", "--tool-mode", "direct"])
         .output()
         .await
         .expect("run keel chat --plan");
@@ -1834,7 +1905,7 @@ async fn chat_plan_mode_runs_bash_in_read_only_sandbox() {
 
     let output = command(data.path(), &provider)
         .args(chat_args(workspace.path(), "inspect with bash"))
-        .arg("--plan")
+        .args(["--plan", "--tool-mode", "direct"])
         .output()
         .await
         .expect("run keel chat --plan");
@@ -1892,6 +1963,8 @@ async fn interactive_chat_toggles_plan_mode_with_slash_plan() {
             "neuralwatt/deepseek-v4.1-flash",
             "--workspace",
             workspace.path().to_str().unwrap(),
+            "--tool-mode",
+            "direct",
             "--yes",
             "--plan",
         ])
@@ -1978,9 +2051,10 @@ fn write_workspace_hooks(workspace: &Path) {
 #[tokio::test]
 async fn chat_without_hooks_does_not_run_workspace_hooks() {
     for extra_args in [vec![], vec!["--plan"]] {
-        let read_args = serde_json::json!({"path": "hello.txt"}).to_string();
+        let script_args =
+            serde_json::json!({"code": r#"tools.read({ path: "hello.txt" }).text"#}).to_string();
         let provider = FauxProvider::start(vec![
-            tool_turn("call_1", "read", &read_args),
+            tool_turn("call_1", "script", &script_args),
             answer_turn("done"),
         ])
         .await;
@@ -2025,9 +2099,10 @@ async fn chat_without_hooks_does_not_run_workspace_hooks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn chat_with_hooks_flag_runs_workspace_hooks() {
-    let read_args = serde_json::json!({"path": "hello.txt"}).to_string();
+    let script_args =
+        serde_json::json!({"code": r#"tools.read({ path: "hello.txt" }).text"#}).to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "read", &read_args),
+        tool_turn("call_1", "script", &script_args),
         answer_turn("done"),
     ])
     .await;
@@ -2065,9 +2140,10 @@ async fn chat_with_hooks_flag_runs_workspace_hooks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn chat_with_keel_hooks_env_runs_workspace_hooks() {
-    let read_args = serde_json::json!({"path": "hello.txt"}).to_string();
+    let script_args =
+        serde_json::json!({"code": r#"tools.read({ path: "hello.txt" }).text"#}).to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "read", &read_args),
+        tool_turn("call_1", "script", &script_args),
         answer_turn("done"),
     ])
     .await;
@@ -2191,12 +2267,16 @@ async fn chat_enables_sandbox_by_default_on_supported_hosts() {
 
     let escape = std::env::temp_dir().join(format!("keel-default-sandbox-{}", std::process::id()));
     let _ = std::fs::remove_file(&escape);
-    let bash = serde_json::json!({
-        "command": format!("printf 'inside\\n' > note.txt; printf 'no\\n' > '{}'", escape.display())
+    let cmd_str = format!(
+        "printf 'inside\\n' > note.txt; printf 'no\\n' > '{}'",
+        escape.display()
+    );
+    let script = serde_json::json!({
+        "code": format!("tools.bash({{ command: {} }}).text", serde_json::to_string(&cmd_str).unwrap())
     })
     .to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "bash", &bash),
+        tool_turn("call_1", "script", &script),
         answer_turn("done"),
     ])
     .await;
@@ -2231,12 +2311,13 @@ async fn chat_enables_sandbox_by_default_on_supported_hosts() {
 async fn chat_no_sandbox_flag_disables_default_sandbox() {
     let escape = std::env::temp_dir().join(format!("keel-no-sandbox-{}", std::process::id()));
     let _ = std::fs::remove_file(&escape);
-    let bash = serde_json::json!({
-        "command": format!("printf 'outside\\n' > '{}'", escape.display())
+    let cmd_str = format!("printf 'outside\\n' > '{}'", escape.display());
+    let script = serde_json::json!({
+        "code": format!("tools.bash({{ command: {} }}).text", serde_json::to_string(&cmd_str).unwrap())
     })
     .to_string();
     let provider = FauxProvider::start(vec![
-        tool_turn("call_1", "bash", &bash),
+        tool_turn("call_1", "script", &script),
         answer_turn("done"),
     ])
     .await;
@@ -2260,4 +2341,395 @@ async fn chat_no_sandbox_flag_disables_default_sandbox() {
     );
     assert_eq!(std::fs::read_to_string(&escape).unwrap(), "outside\n");
     let _ = std::fs::remove_file(&escape);
+}
+
+#[tokio::test]
+async fn chat_subagents_runs_child_streams_progress_and_persists_logs() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("README.md"), "keel subagents work\n").unwrap();
+
+    let child_script = serde_json::json!({
+        "code": r#"tools.read({ path: "README.md" }).text"#
+    })
+    .to_string();
+    let provider = FauxProvider::start(vec![
+        tool_turn(
+            "call_parent",
+            "agent",
+            r#"{"agent":"explore","description":"read README","prompt":"Read README.md and summarize it"}"#,
+        ),
+        tool_turn("call_child", "script", &child_script),
+        answer_turn_with_usage("README says keel subagents work.", 300, 50),
+        answer_turn_with_usage("Summary from subagent: keel subagents work.", 150, 25),
+    ])
+    .await;
+
+    let output = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "inspect README via subagent"))
+        .arg("--subagents")
+        .output()
+        .await
+        .expect("run keel chat --subagents");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "keel chat --subagents failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Summary from subagent: keel subagents work."),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("| subagents in 300 out 50"),
+        "stdout missing subagent usage rollup:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("[subagent:sa-001/explore] started"),
+        "stderr missing subagent start line:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("[subagent:sa-001/explore] tool read:"),
+        "stderr missing child tool line:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("[subagent:sa-001/explore] finished (end, 2 turns, in 300 out 50"),
+        "stderr missing subagent finish line:\n{stderr}"
+    );
+
+    // Child transcript persisted beside parent log without polluting `keel sessions`.
+    let project_dir = keel_core::store::project_dir(data.path(), workspace.path());
+    let sessions = keel_core::store::list(&project_dir).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let child_log = project_dir
+        .join(format!("{}.subagents", sessions[0].meta.id))
+        .join("sa-001.jsonl");
+    assert!(
+        child_log.is_file(),
+        "expected child log at {}",
+        child_log.display()
+    );
+}
+
+#[tokio::test]
+async fn chat_auto_loads_project_instructions_and_preserves_them_on_resume() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    // User-global and workspace instruction files.
+    let global_dir = data.path().join(".keel");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::write(global_dir.join("KEEL.md"), "Global rule: be concise.").unwrap();
+    std::fs::write(
+        workspace.path().join("AGENTS.md"),
+        "Repo rule: run cargo test.",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("KEEL.local.md"),
+        "Local rule: prefer rg.",
+    )
+    .unwrap();
+
+    let provider = FauxProvider::start(vec![
+        answer_turn_with_usage("first reply", 100, 10),
+        answer_turn_with_usage("second reply", 120, 10),
+    ])
+    .await;
+
+    let first = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "hello"))
+        .args(["--system", "CLI override rule."])
+        .output()
+        .await
+        .expect("run first chat");
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("keel: loaded 3 instruction file(s) (KEEL.md, AGENTS.md, KEEL.local.md)"),
+        "stderr:\n{stderr}"
+    );
+
+    // Mutate the file on disk before resuming; resume must keep the stored
+    // header prompt verbatim rather than re-reading or duplicating.
+    std::fs::write(
+        workspace.path().join("AGENTS.md"),
+        "MUTATED RULE SHOULD NOT APPEAR ON RESUME",
+    )
+    .unwrap();
+
+    let resumed = command(data.path(), &provider)
+        .args([
+            "chat",
+            "--resume",
+            "last",
+            "--workspace",
+            &workspace.path().display().to_string(),
+            "--yes",
+            "--prompt",
+            "follow up",
+        ])
+        .output()
+        .await
+        .expect("run resumed chat");
+    assert!(
+        resumed.status.success(),
+        "resume stderr:\n{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 2);
+
+    let first_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let first_system = first_body["messages"][0]["content"]
+        .as_str()
+        .expect("first system prompt");
+    let pos_global = first_system
+        .find("Global rule: be concise.")
+        .expect("global rule present");
+    let pos_repo = first_system
+        .find("Repo rule: run cargo test.")
+        .expect("repo rule present");
+    let pos_local = first_system
+        .find("Local rule: prefer rg.")
+        .expect("local rule present");
+    let pos_cli = first_system
+        .find("CLI override rule.")
+        .expect("CLI --system present");
+    assert!(
+        pos_global < pos_repo && pos_repo < pos_local && pos_local < pos_cli,
+        "unexpected order in system prompt:\n{first_system}"
+    );
+
+    let resumed_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let resumed_system = resumed_body["messages"][0]["content"]
+        .as_str()
+        .expect("resumed system prompt");
+    assert_eq!(resumed_system, first_system);
+    assert!(!resumed_system.contains("MUTATED RULE SHOULD NOT APPEAR ON RESUME"));
+}
+
+#[tokio::test]
+async fn chat_no_instructions_flag_skips_project_instructions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("AGENTS.md"), "Secret workspace rule.").unwrap();
+
+    let provider = FauxProvider::start(vec![answer_turn_with_usage("ok", 50, 5)]).await;
+
+    let output = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "hello"))
+        .arg("--no-instructions")
+        .output()
+        .await
+        .expect("run chat with --no-instructions");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = provider.requests().await;
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let system = body["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
+    assert!(!system.contains("Secret workspace rule."));
+}
+
+#[tokio::test]
+async fn chat_env_no_instructions_skips_project_instructions() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("CLAUDE.md"), "Secret env rule.").unwrap();
+
+    let provider = FauxProvider::start(vec![answer_turn_with_usage("ok", 50, 5)]).await;
+
+    let output = command(data.path(), &provider)
+        .env("KEEL_NO_INSTRUCTIONS", "1")
+        .args(chat_args(workspace.path(), "hello"))
+        .output()
+        .await
+        .expect("run chat with KEEL_NO_INSTRUCTIONS=1");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let requests = provider.requests().await;
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let system = body["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
+    assert!(!system.contains("Secret env rule."));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_defaults_to_code_mode_and_runs_full_workspace_script() {
+    let script = serde_json::json!({
+        "code": r#"
+            const seed = tools.read({ path: "seed.txt" });
+            tools.write({ path: "app.txt", content: "v1\n" });
+            tools.edit({ path: "app.txt", old_string: "v1", new_string: "v2" });
+            const sh = tools.bash({ command: "head -n 1 app.txt" });
+            const rd = tools.read({ path: "app.txt" });
+            if (seed.is_error || sh.is_error || rd.is_error) return "failed";
+            console.log("line1=" + sh.text.trim());
+            return rd.text.includes("v2") && seed.text.includes("MARKER") ? "all-good" : "bad";
+        "#
+    })
+    .to_string();
+
+    let provider = FauxProvider::start(vec![
+        tool_turn("call_script", "script", &script),
+        answer_turn("completed"),
+    ])
+    .await;
+
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("seed.txt"),
+        "MARKER\nINTERMEDIATE_SECRET\n",
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let output = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "update app.txt"))
+        .output()
+        .await
+        .expect("run default keel chat");
+    assert!(
+        output.status.success(),
+        "default code-mode chat failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("app.txt")).unwrap(),
+        "v2\n"
+    );
+
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        tool_names(&requests[0].json()),
+        ["view_image", "script"]
+    );
+    let second = requests[1].json().to_string();
+    assert!(second.contains("all-good"), "{second}");
+    assert!(!second.contains("INTERMEDIATE_SECRET"), "{second}");
+
+    let project_dir = keel_core::store::project_dir(data.path(), workspace.path());
+    let latest = keel_core::store::latest(&project_dir).unwrap();
+    assert_eq!(latest.meta.tool_mode, Some(keel_core::ToolMode::CodeV1));
+}
+
+#[tokio::test]
+async fn tool_mode_env_and_flag_precedence_and_invalid_env_validation() {
+    let provider =
+        FauxProvider::start(vec![answer_turn("direct-env"), answer_turn("code-flag")]).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    // Invalid KEEL_TOOL_MODE fails before creating a session directory.
+    let bad = command(data.path(), &provider)
+        .env("KEEL_TOOL_MODE", "bogus")
+        .args(chat_args(workspace.path(), "hello"))
+        .output()
+        .await
+        .expect("run with invalid KEEL_TOOL_MODE");
+    assert!(!bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_stderr.contains("KEEL_TOOL_MODE must be `code` or `direct`"),
+        "{bad_stderr}"
+    );
+    let project_dir = keel_core::store::project_dir(data.path(), workspace.path());
+    assert!(
+        !project_dir.exists(),
+        "invalid KEEL_TOOL_MODE must fail before creating a session directory"
+    );
+
+    // KEEL_TOOL_MODE=direct selects direct mode.
+    let env_direct = command(data.path(), &provider)
+        .env("KEEL_TOOL_MODE", "direct")
+        .args(chat_args(workspace.path(), "hello"))
+        .output()
+        .await
+        .expect("run with KEEL_TOOL_MODE=direct");
+    assert!(env_direct.status.success());
+
+    // Explicit --tool-mode code wins over KEEL_TOOL_MODE=direct.
+    let flag_code = command(data.path(), &provider)
+        .env("KEEL_TOOL_MODE", "direct")
+        .args(chat_args(workspace.path(), "hello"))
+        .args(["--tool-mode", "code"])
+        .output()
+        .await
+        .expect("run with --tool-mode code override");
+    assert!(flag_code.status.success());
+
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(tool_names(&requests[0].json()), BUILTIN_TOOLS);
+    assert_eq!(
+        tool_names(&requests[1].json()),
+        ["view_image", "script"]
+    );
+}
+
+#[tokio::test]
+async fn chat_default_code_mode_plan_blocks_writes_and_allows_reads() {
+    let script = serde_json::json!({
+        "code": r#"
+            const r = tools.read({ path: "hello.txt" });
+            const w = tools.write({ path: "blocked.txt", content: "no\n" });
+            return (!r.is_error && w.is_error && w.text.includes("plan mode"))
+                ? "plan-ok"
+                : "plan-bad: " + w.text;
+        "#
+    })
+    .to_string();
+    let provider = FauxProvider::start(vec![
+        tool_turn("call_plan_script", "script", &script),
+        answer_turn("plan ready"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("hello.txt"), "hi\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+
+    let output = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "plan in code mode"))
+        .arg("--plan")
+        .output()
+        .await
+        .expect("run keel chat --plan in default code mode");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!workspace.path().join("blocked.txt").exists());
+
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        tool_names(&requests[0].json()),
+        ["view_image", "script"]
+    );
+    assert!(requests[1].json().to_string().contains("plan-ok"));
+    let bash_available = keel_tools::plan_sandbox_supported();
+    assert!(
+        system_text(&requests[0].json())
+            .unwrap_or_default()
+            .contains(keel_core::plan_mode_prompt(bash_available).trim()),
+        "default code-mode --plan must still inject the matching plan-mode prompt"
+    );
 }

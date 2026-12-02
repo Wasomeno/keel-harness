@@ -80,7 +80,14 @@ maps them to the environment keel reads:
 | `neuralwatt` | `NEURALWATT_API_KEY` | `KEEL_NEURALWATT_BASE_URL` |
 | `openai` | `OPENAI_API_KEY` | `KEEL_OPENAI_BASE_URL`, `OPENAI_BASE_URL` |
 | `anthropic` | `ANTHROPIC_API_KEY` | `KEEL_ANTHROPIC_BASE_URL`, `ANTHROPIC_BASE_URL` |
+| `grok` | `XAI_API_KEY` | `KEEL_GROK_BASE_URL` |
 | `custom` | `KEEL_CUSTOM_API_KEY` (optional) | `KEEL_CUSTOM_BASE_URL` |
+
+When Harbor does not resolve an API key from host environment variables, the
+adapter falls back to keel's host credential store (`KEEL_CREDENTIALS` or the
+platform default path) under the provider key (for example `grok` from
+`keel auth login grok`), refreshing expired OAuth access tokens on the host
+before passing the bearer token into the container.
 
 The adapter forwards the key under the destination name in the table. It
 forwards the resolved base URL under the `KEEL_*_BASE_URL` name keel's catalog

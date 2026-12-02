@@ -95,9 +95,16 @@ impl SkillCatalog {
     }
 
     pub fn discover_with_home(workspace: &Path, home: Option<&Path>) -> Self {
+        let roots = skill_roots(workspace, home);
+        Self::discover_roots(roots.iter().map(PathBuf::as_path))
+    }
+
+    /// Scans `roots` in order; later roots replace an earlier skill of the
+    /// same name.
+    pub fn discover_roots<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
         let mut found = BTreeMap::new();
-        for root in skill_roots(workspace, home) {
-            scan_root(&root, &mut found);
+        for root in roots {
+            scan_root(root, &mut found);
         }
         let skills: Vec<Skill> = found.into_values().collect();
         Self {
@@ -223,12 +230,16 @@ impl Tool for SkillTool {
             json!({
                 "type": "object",
                 "properties": {
+                    "label": {
+                        "type": "string",
+                        "description": "Required short plain-language progress label describing what you are doing (3-8 words, present participle, no raw commands or paths, no trailing dots)."
+                    },
                     "skill": {
                         "type": "string",
                         "description": "Skill name, exactly as listed in the system prompt."
                     }
                 },
-                "required": ["skill"]
+                "required": ["label", "skill"]
             }),
         )
     }

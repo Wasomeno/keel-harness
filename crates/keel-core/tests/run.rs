@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use keel_core::{
     CompactionReason, Harness, RunEvent, RunStop, SUMMARY_PREFIX, Session, SessionLog, SessionMeta,
-    TestOutcome, VERIFY_PROMPT_PREFIX,
+    TestOutcome, ToolMode, VERIFY_PROMPT_PREFIX,
 };
 use keel_llm_protocol::anthropic_messages::AnthropicMessages;
 use keel_llm_protocol::openai_chat::OpenAiChat;
+use keel_llm_protocol::openai_responses::OpenAiResponses;
 use keel_llm_route::{Auth, Client, EnvResolver, Framing, RetryPolicy, Route};
 use keel_llm_types::{
     CacheBreakpoint, CacheObject, CachePolicy, Compat, Content, ProtocolId, ToolCallId, ToolSpec,
@@ -449,6 +450,562 @@ async fn executes_a_tool_and_replays_its_output() {
         .expect("a tool result was replayed");
     assert_eq!(tool_message["tool_call_id"], "call_1");
     assert_eq!(tool_message["content"], "echo:hi");
+}
+
+fn script_turn(code: &str) -> Turn {
+    tool_turn("call_script", "script", &json!({"code": code}).to_string())
+}
+
+#[tokio::test]
+async fn code_mode_uses_native_results_on_responses_and_anthropic() {
+    fn sse(events: Vec<Value>) -> Turn {
+        Turn::sse(
+            events
+                .into_iter()
+                .map(|event| {
+                    Chunk::text(format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+    let args = json!({"code": r#"const r = tool("read", { path: "fixture.txt" }); r.is_error ? "bad" : "read it""#});
+    let responses = vec![
+        sse(vec![
+            json!({"type":"response.output_item.done","item":{"id":"fc_1","call_id":"call_script",
+                "type":"function_call","name":"script","arguments":args.to_string()}}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ]),
+        sse(vec![
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ]),
+    ];
+    let anthropic = vec![
+        sse(vec![
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",
+                "content":[],"model":"claude-test","stop_reason":null}}),
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":"toolu_script","name":"script","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta",
+                "partial_json":args.to_string()}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+            json!({"type":"message_stop"}),
+        ]),
+        anthropic_answer_turn("done"),
+    ];
+    for (is_anthropic, turns) in [(false, responses), (true, anthropic)] {
+        let provider = FauxProvider::start(turns).await;
+        let route = if is_anthropic {
+            anthropic_route(provider.url().to_owned())
+        } else {
+            let mut route = route(provider.url().to_owned());
+            route.protocol = Arc::new(OpenAiResponses::new(Compat::for_protocol(
+                ProtocolId::OpenAiResponses,
+            )));
+            route
+        };
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("fixture.txt"), "INTERMEDIATE_ONLY").unwrap();
+        let mut harness = Harness::new(
+            Session::new(route, Client::new().unwrap()),
+            Arc::new(keel_tools::builtin::registry()),
+            Workspace::open(directory.path()).unwrap(),
+        )
+        .with_permissions(PermissionGate::AllowAll)
+        .with_tool_mode(ToolMode::CodeV1);
+        assert_eq!(
+            harness.run("inspect", |_| {}).await.unwrap().stop,
+            RunStop::EndTurn
+        );
+        let requests = provider.requests().await;
+        let body = requests[1].json().to_string();
+        assert!(
+            body.contains(if is_anthropic {
+                "\"type\":\"tool_result\""
+            } else {
+                "\"type\":\"function_call_output\""
+            }),
+            "{body}"
+        );
+        assert!(body.contains("read it"), "{body}");
+        assert!(!body.contains("INTERMEDIATE_ONLY") && !body.contains("/script/"));
+    }
+}
+
+#[tokio::test]
+async fn code_mode_composes_real_tools_and_only_replays_the_script_result() {
+    let provider = FauxProvider::start(vec![
+        script_turn(
+            r#"
+            const names = tool("glob", { pattern: "*.txt" });
+            const rows = batch([
+                { name: "read", args: { path: names.text.trim() } },
+                { name: "read", args: { path: "absent" } },
+            ]);
+            const wrote = tools.write({ path: "out.txt", content: "updated\n" });
+            if (names.is_error) return names.text;
+            if (rows[0].is_error) return rows[0].text;
+            if (wrote.is_error) return wrote.text;
+            console.log("summary-line");
+            return rows[0].text.includes("PRIVATE_FIXTURE") && rows[1].is_error
+                ? "found the marker"
+                : "wrong";
+        "#,
+        ),
+        answer_turn("done"),
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("a.txt"),
+        "PRIVATE_FIXTURE\nINTERMEDIATE_ONLY\n",
+    )
+    .unwrap();
+    let meta = SessionMeta::new("script-test", "test", "gpt-4.1", "openai-chat")
+        .tool_mode(ToolMode::CodeV1);
+    let log = Arc::new(SessionLog::create(directory.path(), &meta).unwrap());
+    let session = Session::new(route(provider.url().to_owned()), Client::new().unwrap())
+        .with_sink(log.clone());
+    let mut harness = Harness::new(
+        session,
+        Arc::new(keel_tools::builtin::registry()),
+        Workspace::open(directory.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_tool_mode(ToolMode::CodeV1);
+    let mut children = Vec::new();
+    let result = harness
+        .run("inspect", |event| {
+            if let RunEvent::ToolFinished {
+                call_id,
+                name,
+                output,
+                ..
+            } = event
+                && call_id.starts_with("call_script/script/")
+            {
+                assert!(output.is_empty());
+                children.push(name.to_owned());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.stop, RunStop::EndTurn);
+    assert_eq!(children, ["glob", "read", "read", "write"]);
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("out.txt")).unwrap(),
+        "updated\n"
+    );
+    let requests = provider.requests().await;
+    let initial = requests[0].json();
+    let names: Vec<_> = initial["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["view_image", "script"]);
+    let final_request = requests[1].json();
+    let result = final_request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|msg| msg["tool_call_id"] == "call_script")
+        .unwrap();
+    assert_eq!(result["content"], "summary-line\nfound the marker");
+    assert!(!final_request.to_string().contains("call_script/script/"));
+    assert!(!final_request.to_string().contains("INTERMEDIATE_ONLY"));
+    let log_text = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!log_text.contains("INTERMEDIATE_ONLY"));
+    let records: Vec<Value> = log_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|row: &Value| row["type"] == "script_tool")
+        .collect();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[2]["record"]["parent_call_id"], "call_script");
+    assert_eq!(records[2]["record"]["is_error"], true);
+    assert_eq!(records[3]["record"]["files"], json!(["out.txt"]));
+    assert!(
+        records
+            .iter()
+            .all(|r| !r.to_string().contains("PRIVATE_FIXTURE"))
+    );
+    let (loaded, history) = keel_core::store::read(log.path()).unwrap();
+    assert_eq!(loaded.tool_mode, Some(ToolMode::CodeV1));
+    assert!(
+        !serde_json::to_string(&history)
+            .unwrap()
+            .contains("call_script/script/")
+    );
+}
+
+#[tokio::test]
+async fn code_mode_enforces_scope_and_checks_permissions_per_child() {
+    let provider = FauxProvider::start(vec![
+        tool_turn_many(&[
+            ("forged_read", "read", r#"{"path":"file.txt"}"#),
+            (
+                "forged_write",
+                "write",
+                r#"{"path":"unexpected","content":"no"}"#,
+            ),
+        ]),
+        script_turn(
+            r#"
+            const hidden = tool("glob", { pattern: "*" });
+            const write = tool("write", { path: "unexpected", content: "no" });
+            const denied = tool("read", { path: "file.txt" });
+            const allowed = tool("read", { path: "file.txt" });
+            hidden.is_error
+                && write.is_error
+                && write.text.includes("plan mode")
+                && denied.text.includes("permission denied")
+                && !allowed.is_error
+                ? "policy worked"
+                : "wrong"
+        "#,
+        ),
+        answer_turn("done"),
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("file.txt"), "readable").unwrap();
+    let (permission, mut rx) = PermissionGate::ask();
+    let host = tokio::spawn(async move {
+        let request = rx.recv().await.unwrap();
+        assert_eq!(request.tool, "read");
+        assert_eq!(request.arguments["path"], "file.txt");
+        request.respond(keel_tools::PermissionDecision::deny("fixture denial"));
+        let request = rx.recv().await.unwrap();
+        assert_eq!(request.tool, "read");
+        request.respond(keel_tools::PermissionDecision::Allow);
+        assert!(rx.try_recv().is_err());
+    });
+    let registry = keel_tools::builtin::registry();
+    let specs = registry
+        .specs()
+        .into_iter()
+        .filter(|spec| spec.name == "read" || spec.name == "write")
+        .collect();
+    let session =
+        Session::new(route(provider.url().to_owned()), Client::new().unwrap()).with_tools(specs);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(registry),
+        Workspace::open(directory.path()).unwrap(),
+    )
+    .with_permissions(permission)
+    .with_plan_mode(true)
+    .with_tool_mode(ToolMode::CodeV1);
+    assert_eq!(
+        harness.run("inspect", |_| {}).await.unwrap().stop,
+        RunStop::EndTurn
+    );
+    host.await.unwrap();
+    assert!(!directory.path().join("unexpected").exists());
+    let requests = provider.requests().await;
+    let rejected = requests[1].json().to_string();
+    assert!(rejected.contains("only available inside script"));
+    assert!(rejected.contains("not available in the current tool scope"));
+    assert!(requests[2].json().to_string().contains("policy worked"));
+}
+
+#[tokio::test]
+async fn code_mode_bounds_loops_and_child_calls_and_returns_errors() {
+    let provider = FauxProvider::start(vec![
+        script_turn(r#"try { while (true) {} } catch (e) {} "unreachable""#),
+        script_turn(
+            r#"for (let i = 0; i < 25; i++) { tool("read", { path: "missing" }); } "unreachable""#,
+        ),
+        script_turn(r#"eval("1 + 1"); "unreachable""#),
+        answer_turn("done"),
+    ])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = build(
+        provider.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        directory.path(),
+    )
+    .with_tool_mode(ToolMode::CodeV1);
+    let mut outcomes = Vec::new();
+    let mut reads = 0;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.run("inspect", |event| match event {
+            RunEvent::ToolFinished {
+                name: "script",
+                is_error,
+                output,
+                ..
+            } => {
+                assert!(is_error);
+                outcomes.push(output.to_owned());
+            }
+            RunEvent::ToolStarted { name: "read", .. } => reads += 1,
+            _ => {}
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.stop, RunStop::EndTurn);
+    assert!(
+        outcomes[0].to_ascii_lowercase().contains("loop"),
+        "{outcomes:?}"
+    );
+    assert!(outcomes[1].contains("24-child-call limit"), "{outcomes:?}");
+    assert!(
+        outcomes[2].contains("after 0 child call(s)"),
+        "{outcomes:?}"
+    );
+    assert_eq!(reads, 24);
+}
+
+#[tokio::test]
+async fn code_mode_cancellation_closes_the_script_turn() {
+    let provider = FauxProvider::start(vec![script_turn(
+        r#"const first = tool("read", { path: "a" }); tool("read", { path: "b" }).text"#,
+    )])
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (permission, mut rx) = PermissionGate::ask();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let host_cancel = cancel.clone();
+    let main = tokio::spawn(async move {
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.arguments["path"], "a");
+        host_cancel.cancel();
+        assert!(rx.try_recv().is_err());
+    });
+    let mut harness = build(
+        provider.url().to_owned(),
+        keel_tools::builtin::registry(),
+        permission,
+        directory.path(),
+    )
+    .with_cancellation(cancel)
+    .with_tool_mode(ToolMode::CodeV1);
+    let result = tokio::time::timeout(Duration::from_secs(5), harness.run("inspect", |_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    main.await.unwrap();
+    assert_eq!(result.stop, RunStop::Cancelled);
+    assert_eq!(provider.requests().await.len(), 1);
+    let result = harness
+        .session()
+        .history
+        .iter()
+        .flat_map(|m| m.tool_results())
+        .next()
+        .unwrap();
+    assert_eq!(result.0.as_str(), "call_script");
+    assert!(result.2 && result.1.contains("cancelled"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_tracks_mutations_tests_and_compaction_facts_across_resume() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let provider = FauxProvider::start(vec![
+        script_turn(
+            r#"
+            tools.write({ path: "src.txt", content: "v1\n" });
+            tools.apply_patch({
+                patch: "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+hello\n"
+            });
+            const t = tools.bash({ command: "./test.py" });
+            return t.ok ? "verified" : t.text;
+        "#,
+        ),
+        answer_turn("first turn done"),
+        answer_turn_with_usage(
+            "Changed src.txt and patched.txt; ran ./test.py; nothing unverified.",
+            9_000,
+            100,
+        ),
+        answer_turn_with_usage("handoff: updated src.txt and patched.txt", 120, 30),
+        answer_turn_with_usage("resumed turn done", 500, 20),
+    ])
+    .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let test_script = directory.path().join("test.py");
+    std::fs::write(&test_script, "#!/bin/sh\necho '1 passed'\nexit 0\n").unwrap();
+    std::fs::set_permissions(&test_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let meta = SessionMeta::new("script-facts", "test", "gpt-4.1", "openai-chat")
+        .tool_mode(ToolMode::CodeV1);
+    let log = Arc::new(SessionLog::create(directory.path(), &meta).unwrap());
+    let mut r = route(provider.url().to_owned());
+    r.context_window = 10_000;
+    r.max_output_tokens = 1_000;
+    let session = Session::new(r, Client::new().unwrap()).with_sink(log.clone());
+    let mut harness = Harness::new(
+        session,
+        Arc::new(keel_tools::builtin::registry()),
+        Workspace::open(directory.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_tool_mode(ToolMode::CodeV1)
+    .with_test_loop()
+    .with_budget(keel_core::BudgetConfig {
+        expect_tests: true,
+        ..keel_core::BudgetConfig::benchmark()
+    });
+
+    let outcome = harness.run("implement and test", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.progress.run.mutations, 2);
+    assert_eq!(outcome.progress.run.test_runs, 1);
+
+    // Reopen the session from disk before compaction and verify script facts
+    // survive restore + threshold compaction into WorkingMemory!
+    let (reopened_log, _, messages, working_memory) =
+        SessionLog::open_with_state(directory.path(), "script-facts").unwrap();
+    let reopened_log = Arc::new(reopened_log);
+    let mut r2 = route(provider.url().to_owned());
+    r2.context_window = 10_000;
+    r2.max_output_tokens = 1_000;
+    let mut resumed_session =
+        Session::new(r2, Client::new().unwrap()).with_sink(reopened_log.clone());
+    resumed_session.history = messages;
+    if let Some(memory) = working_memory {
+        resumed_session.restore_working_memory(memory);
+    }
+    resumed_session.restore_script_facts(reopened_log.pending_script_facts().clone());
+
+    let mut resumed_harness = Harness::new(
+        resumed_session,
+        Arc::new(keel_tools::builtin::registry()),
+        Workspace::open(directory.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_tool_mode(ToolMode::CodeV1);
+
+    let mut saw_memory = None;
+    let outcome = resumed_harness
+        .run("follow up", |event| {
+            if let RunEvent::Compacted { memory, .. } = event {
+                saw_memory = Some(memory);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    let memory = saw_memory.expect("threshold compaction ran on resume");
+    assert!(memory.files_remembered >= 2, "{memory:?}");
+    assert!(memory.commands_remembered >= 1, "{memory:?}");
+    let compacted_request = provider.requests().await[4].json().to_string();
+    assert!(compacted_request.contains("src.txt"), "{compacted_request}");
+    assert!(
+        compacted_request.contains("patched.txt"),
+        "{compacted_request}"
+    );
+    assert!(
+        compacted_request.contains("./test.py"),
+        "{compacted_request}"
+    );
+}
+
+#[tokio::test]
+async fn code_mode_accepts_optional_labels_and_keeps_native_ui_tools() {
+    struct NativeUiStub(&'static str);
+    impl Tool for NativeUiStub {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn spec(&self) -> keel_llm_types::ToolSpec {
+            keel_tools::tool_spec(self.0, "ui stub", json!({"type": "object"}))
+        }
+        fn summarize(&self, _: &Value) -> String {
+            self.0.to_owned()
+        }
+        fn allowed_in_plan_mode(&self) -> bool {
+            true
+        }
+        fn execute<'a>(
+            &'a self,
+            _: Value,
+            _: &'a keel_tools::ToolContext,
+        ) -> keel_tools::ToolFuture<'a> {
+            Box::pin(async { keel_tools::ToolOutcome::ok(r#"{"component":"plan"}"#) })
+        }
+    }
+
+    let provider = FauxProvider::start(vec![
+        tool_turn_many(&[
+            (
+                "call_cat",
+                "script_tools",
+                r#"{"name":"read","label":"Checking read parameters"}"#,
+            ),
+            (
+                "call_script",
+                "script",
+                r#"{"code":"tools.read({ path: 'a.txt' }).text","label":"Reading fixture file"}"#,
+            ),
+            ("call_ui", "keel-ui__show_plan", r#"{"title":"T"}"#),
+        ]),
+        answer_turn("done"),
+    ])
+    .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("a.txt"), "hello").unwrap();
+    let mut registry = keel_tools::builtin::registry();
+    registry.register(NativeUiStub("keel-ui__show_plan"));
+    registry.register(NativeUiStub("mcp__demo__ping"));
+
+    let mut harness = build(
+        provider.url().to_owned(),
+        registry,
+        PermissionGate::AllowAll,
+        directory.path(),
+    )
+    .with_tool_mode(ToolMode::CodeV1);
+
+    let mut started_args = Vec::new();
+    let outcome = harness
+        .run("inspect", |event| {
+            if let RunEvent::ToolStarted {
+                name, arguments, ..
+            } = event
+                && matches!(name, "script" | "script_tools")
+            {
+                started_args.push((name.to_owned(), arguments.to_owned()));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(started_args.len(), 2);
+    assert!(started_args[0].1.contains("Checking read parameters"));
+    assert!(started_args[1].1.contains("Reading fixture file"));
+
+    let requests = provider.requests().await;
+    let first_req = requests[0].json();
+    let tools: Vec<&str> = first_req["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(tools.contains(&"keel-ui__show_plan"), "{tools:?}");
+    assert!(tools.contains(&"script"), "{tools:?}");
+    assert!(tools.contains(&"script_tools"), "{tools:?}");
+    assert!(!tools.contains(&"read"), "{tools:?}");
+
+    let second = requests[1].json().to_string();
+    assert!(second.contains("hello"), "{second}");
+    assert!(second.contains(r#"{\"component\":\"plan\"}"#), "{second}");
 }
 
 #[tokio::test]
