@@ -15,9 +15,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::Stream;
 use keel_llm_protocol::StreamDecoder;
-use keel_llm_types::{ErrorKind, LlmError, LlmEvent, Request};
+use keel_llm_types::{ErrorKind, LlmError, LlmEvent, ProtocolId, Request, ToolChoice};
 
 use crate::auth::{EnvResolver, SecretResolver};
+use crate::cache_probe::{CacheProbe, CacheSample};
 use crate::retry::{RetryDecision, RetryPolicy};
 use crate::route::{Framing, Route};
 use crate::sse::SseDecoder;
@@ -52,6 +53,7 @@ pub struct Client {
     http: reqwest::Client,
     resolver: Arc<dyn SecretResolver>,
     stream_idle_timeout: Option<Duration>,
+    cache_probe: Option<Arc<CacheProbe>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -79,6 +81,7 @@ impl Client {
             http,
             resolver,
             stream_idle_timeout: clamp_stream_idle_timeout(stream_idle_timeout_from_env()?),
+            cache_probe: None,
         })
     }
 
@@ -90,6 +93,11 @@ impl Client {
     /// without touching the process environment.
     pub fn with_stream_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.stream_idle_timeout = clamp_stream_idle_timeout(timeout);
+        self
+    }
+
+    pub fn with_cache_probe(mut self, probe: Arc<CacheProbe>) -> Self {
+        self.cache_probe = Some(probe);
         self
     }
 
@@ -176,12 +184,24 @@ impl Client {
 
         let mut warnings = encoded.warnings;
         warnings.extend(encoded.cache_warnings.iter().map(ToString::to_string));
+        let cache_sample = if route.protocol_id() == ProtocolId::OpenAiResponses {
+            self.cache_probe.as_ref().and_then(|probe| {
+                probe.start(
+                    &encoded.body,
+                    &route.endpoint,
+                    request.tool_choice == ToolChoice::Auto,
+                )
+            })
+        } else {
+            None
+        };
         match route.framing {
             Framing::Sse => Ok(EventStream::new(
                 response,
                 route.protocol.decoder(),
                 warnings,
                 self.stream_idle_timeout,
+                cache_sample,
             )),
         }
     }
@@ -224,6 +244,7 @@ pub struct EventStream {
     saw_terminal: bool,
     idle_timeout: Option<Duration>,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    cache_sample: Option<CacheSample>,
 }
 
 impl std::fmt::Debug for EventStream {
@@ -242,6 +263,7 @@ impl EventStream {
         decoder: Box<dyn StreamDecoder>,
         warnings: Vec<String>,
         idle_timeout: Option<Duration>,
+        cache_sample: Option<CacheSample>,
     ) -> Self {
         let mut queue = VecDeque::new();
         for warning in warnings {
@@ -256,6 +278,7 @@ impl EventStream {
             saw_terminal: false,
             idle_timeout,
             deadline: idle_timeout.map(|timeout| Box::pin(tokio::time::sleep(timeout))),
+            cache_sample,
         }
     }
 
@@ -277,6 +300,9 @@ impl EventStream {
             // provider sends after it instead of keeping the body open.
             if self.finished {
                 continue;
+            }
+            if let (Some(sample), LlmEvent::Usage(usage)) = (&mut self.cache_sample, &event) {
+                sample.usage(*usage);
             }
             let terminal = matches!(event, LlmEvent::Done { .. } | LlmEvent::Error(_));
             self.queue.push_back(Ok(event));

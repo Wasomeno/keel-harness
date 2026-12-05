@@ -84,20 +84,36 @@ pub(crate) fn stays_native(name: &str) -> bool {
 
 fn builtin_signature(name: &str) -> Option<&'static str> {
     match name {
-        "read" => Some("read({ path, offset?, limit? })"),
-        "glob" => Some("glob({ pattern, path?, max_results? })"),
+        "read" => Some(
+            "read({ path, offset?, limit? }) — 0-based line `offset`; lines carry a 1-based `N→` gutter (strip `/^\\s*\\d+→/` before parsing in JS); partial reads end with `[lines A-B of N]`; symlinks refused",
+        ),
+        "glob" => Some(
+            "glob({ pattern, path?, max_results? }) — sorted workspace-relative paths; skips hidden and `.gitignore`'d files",
+        ),
         "search" => Some(
-            "search({ pattern, path?, glob?, case_sensitive?, max_results?, context?, before?, after? })",
+            "search({ pattern, path?, glob?, case_sensitive?, max_results?, context?, before?, after? }) — Rust regex via `rg`; honors `.gitignore`; returns `path:line:text` (context 0-20)",
         ),
-        "write" => Some("write({ path, content })"),
-        "edit" => Some("edit({ path, old_string, new_string, replace_all? })"),
-        "apply_patch" => Some("apply_patch({ patch /* unified diff ---/+++/@@ */ })"),
-        "bash" => Some("bash({ command, workdir?, timeout_ms? })"),
+        "write" => Some(
+            "write({ path, content }) — creates parent dirs; replaces atomically; strips uniform `N→` read gutter",
+        ),
+        "edit" => Some(
+            "edit({ path, old_string, new_string, replace_all? }) — `old_string` must match verbatim (auto-strips uniform `N→` read gutter); errors on multiple matches unless `replace_all: true`",
+        ),
+        "apply_patch" => Some(
+            "apply_patch({ patch }) — unified diff (`---`/`+++`/`@@ -L,C +L,C @@`, not `*** Begin Patch` and not bare `@@`); use `--- /dev/null` to create; no deletes, renames, or fuzzy match; prefer `edit` for a 1-place edit",
+        ),
+        "bash" => Some(
+            "bash({ command, workdir?, timeout_ms? }) — returns `exit: N\\n...` (strip leading `exit:` line if parsing stdout); Unix `cwd` persists across calls; `workdir` is workspace-relative",
+        ),
         "jobs" => Some(
-            "jobs({ action: \"start\"|\"poll\"|\"wait\"|\"kill\"|\"list\", command?, workdir?, timeout_ms?, job?, offset?, view?, max_bytes? })",
+            "jobs({ action: \"start\"|\"poll\"|\"wait\"|\"kill\"|\"list\", command?, workdir?, timeout_ms?, job?, offset?, view?, max_bytes? }) — Unix background jobs",
         ),
-        "web_search" => Some("web_search({ query, max_results?, search_depth?, topic?, days? })"),
-        "web_fetch" => Some("web_fetch({ url, offset?, max_chars?, raw? })"),
+        "web_search" => {
+            Some("web_search({ query, max_results?, search_depth?, topic?, days? }) — web search")
+        }
+        "web_fetch" => Some(
+            "web_fetch({ url, offset?, max_chars?, raw? }) — fetch URL text (`max_chars` up to 60000)",
+        ),
         _ => None,
     }
 }
@@ -114,25 +130,34 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
     }
     let mut surface = String::new();
     if !signatures.is_empty() {
-        surface.push_str("Built-in signatures: ");
-        surface.push_str(&signatures.join("; "));
-        surface.push('.');
+        surface.push_str("Built-in tools:\n- ");
+        surface.push_str(&signatures.join("\n- "));
     }
     if !extra_names.is_empty() {
         if !surface.is_empty() {
-            surface.push(' ');
+            surface.push('\n');
         }
-        surface.push_str("Additional tools (inspect schema with `script_tools`): ");
+        surface.push_str(
+            "Additional tools (inspect schemas in one call via `script_tools({ names: [...] })`): ",
+        );
         surface.push_str(&extra_names.join(", "));
         surface.push('.');
     }
+    let tool_kib = MAX_TOOL_BYTES / 1024;
+    let result_kib = MAX_RESULT_BYTES / 1024;
     let footer = if extra_names.is_empty() {
-        "Check `r.is_error` on results, and filter or summarize large outputs in JS before \
-         returning."
+        format!(
+            "Check `r.is_error` on results. Each child tool result caps at {tool_kib} KiB and \
+             script output at {result_kib} KiB, so page large reads with `offset`/`limit` and \
+             filter or summarize outputs in JS before returning."
+        )
     } else {
-        "Check `r.is_error` on results, filter or summarize large outputs in JS before \
-         returning, and call `script_tools` when you need full parameter schemas or tool \
-         details."
+        format!(
+            "Check `r.is_error` on results. Each child tool result caps at {tool_kib} KiB and \
+             script output at {result_kib} KiB, so page large reads with `offset`/`limit`, \
+             filter or summarize outputs in JS before returning, and pass `names: [...]` to \
+             `script_tools` to inspect multiple additional tool schemas in one call."
+        )
     };
 
     let mut advertised = vec![tool_spec(
@@ -146,9 +171,12 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
              - `tool(name, args = {{}})` (or `tools.<name>(args)`) -> `{{ text, is_error, ok }}`\n\
              - `batch([{{ name, args }}, ...])` -> array of `{{ text, is_error, ok }}` in input \
                order (1..={MAX_BATCH} calls; read-only calls run concurrently; up to \
-               {MAX_CALLS} child calls per script)\n\
+               {MAX_CALLS} child calls per script). Batch related independent lookups, not \
+               calls that depend on interpreting an earlier result.\n\
              - `console.log(...)` / `print(...)` appends output lines; a final expression or \
                top-level `return value` is also returned.\n\
+             - Top-level tools advertised directly alongside `script` (such as `agent`, \
+               `view_image`, or host UI tools) are not inside `script`; call them directly.\n\
              {surface}\n\
              {footer}"
         ),
@@ -172,14 +200,24 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
         advertised.push(tool_spec(
             CATALOG,
             "Return names, descriptions, and JSON input schemas of the tools available inside \
-             `script`. Omit `name` to list all available tool names, or pass `name` to inspect \
-             one tool's full schema.",
+             `script`. Pass `names: [\"tool_a\", \"tool_b\"]` to inspect multiple tools in one \
+             call, `name` for a single tool, or omit both to get all additional tool schemas (when \
+             at most 8 additional tools exist) and all available tool names.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Exact tool name to inspect, or omit to list names."
+                        "description": "Single exact tool name to inspect."
+                    },
+                    "names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Multiple exact tool names to inspect in one call."
+                    },
+                    "include_schemas": {
+                        "type": "boolean",
+                        "description": "When true and `name`/`names` are omitted, return schemas for all additional tools even when more than 8 exist."
                     },
                     "label": {
                         "type": "string",
@@ -192,6 +230,119 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
         ));
     }
     advertised
+}
+
+const AUTO_SCHEMA_TOOL_LIMIT: usize = 8;
+
+/// Handles a `script_tools` catalog lookup against the in-scope script tools.
+pub(crate) fn catalog_lookup(tools: &[ToolSpec], args: &Value) -> ToolOutcome {
+    const USAGE: &str = "script_tools expects optional `name` (string), `names` (string[]), or `include_schemas` (boolean)";
+    let Some(obj) = args.as_object() else {
+        return ToolOutcome::error(USAGE);
+    };
+    for (key, value) in obj {
+        match key.as_str() {
+            "name" | "label" if value.is_string() => {}
+            "names"
+                if value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string)) => {}
+            "include_schemas" if value.is_boolean() => {}
+            _ => return ToolOutcome::error(USAGE),
+        }
+    }
+
+    let single = obj.get("name").and_then(Value::as_str);
+    let many = obj.get("names").and_then(Value::as_array);
+    if single.is_some() && many.is_some() {
+        return ToolOutcome::error("pass either `name` or `names`, not both");
+    }
+
+    let schema_json = |spec: &ToolSpec| {
+        json!({
+            "name": spec.name,
+            "description": spec.description,
+            "input_schema": spec.input_schema,
+        })
+    };
+    let available_names = || {
+        tools
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<Vec<_>>()
+    };
+
+    if let Some(name) = single {
+        return tools.iter().find(|spec| spec.name == name).map_or_else(
+            || {
+                ToolOutcome::error(format!(
+                    "no script tool named `{name}` is available; available: {}",
+                    available_names().join(", ")
+                ))
+            },
+            |spec| ToolOutcome::ok(schema_json(spec).to_string()),
+        );
+    }
+
+    if let Some(items) = many {
+        if items.is_empty() {
+            return ToolOutcome::error("`names` must contain at least one tool name");
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::with_capacity(items.len());
+        let mut missing = Vec::new();
+        for item in items {
+            let name = item.as_str().expect("validated string item");
+            if !seen.insert(name) {
+                continue;
+            }
+            match tools.iter().find(|spec| spec.name == name) {
+                Some(spec) => found.push(schema_json(spec)),
+                None => missing.push(name),
+            }
+        }
+        if !missing.is_empty() {
+            return ToolOutcome::error(format!(
+                "unknown script tool(s): {}; available: {}",
+                missing.join(", "),
+                available_names().join(", ")
+            ));
+        }
+        return ToolOutcome::ok(Value::Array(found).to_string());
+    }
+
+    let include_schemas = obj.get("include_schemas").and_then(Value::as_bool);
+    let extra_schemas: Vec<Value> = tools
+        .iter()
+        .filter(|spec| builtin_signature(&spec.name).is_none())
+        .map(schema_json)
+        .collect();
+    let names = available_names();
+    let emit_extra = match include_schemas {
+        Some(true) => !extra_schemas.is_empty(),
+        Some(false) => false,
+        None => !extra_schemas.is_empty() && extra_schemas.len() <= AUTO_SCHEMA_TOOL_LIMIT,
+    };
+    if emit_extra {
+        return ToolOutcome::ok(
+            json!({
+                "names": names,
+                "additional_schemas": extra_schemas,
+            })
+            .to_string(),
+        );
+    }
+    if include_schemas == Some(true) {
+        let all_schemas: Vec<Value> = tools.iter().map(schema_json).collect();
+        return ToolOutcome::ok(
+            json!({
+                "names": names,
+                "schemas": all_schemas,
+            })
+            .to_string(),
+        );
+    }
+    ToolOutcome::ok(json!(names).to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -824,5 +975,118 @@ mod tests {
         let names: Vec<_> = with_extra.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, [SCRIPT, CATALOG]);
         assert!(with_extra[0].description.contains("script_tools"));
+    }
+
+    #[test]
+    fn includes_builtin_contracts_only_for_in_scope_tools() {
+        let read_only = specs(&[
+            tool_spec("read", "read", json!({})),
+            tool_spec("glob", "glob", json!({})),
+            tool_spec("search", "search", json!({})),
+        ]);
+        let desc = &read_only[0].description;
+        assert!(desc.contains("0-based line `offset`"), "{desc}");
+        assert!(desc.contains("`N→` gutter"), "{desc}");
+        assert!(desc.contains("32 KiB"), "{desc}");
+        assert!(desc.contains("16 KiB"), "{desc}");
+        assert!(desc.contains("Rust regex"), "{desc}");
+        assert!(
+            desc.contains("Top-level tools advertised directly alongside `script`"),
+            "{desc}"
+        );
+        assert!(!desc.contains("bash("), "{desc}");
+        assert!(!desc.contains("apply_patch("), "{desc}");
+
+        let full = specs(&[
+            tool_spec("read", "read", json!({})),
+            tool_spec("edit", "edit", json!({})),
+            tool_spec("apply_patch", "apply_patch", json!({})),
+            tool_spec("bash", "bash", json!({})),
+        ]);
+        let full_desc = &full[0].description;
+        assert!(full_desc.contains("`exit: N\\n...`"), "{full_desc}");
+        assert!(full_desc.contains("Unix `cwd` persists"), "{full_desc}");
+        assert!(full_desc.contains("--- /dev/null"), "{full_desc}");
+        assert!(
+            full_desc.contains("auto-strips uniform `N→`"),
+            "{full_desc}"
+        );
+    }
+
+    #[test]
+    fn catalog_lookup_supports_batch_names_and_auto_additional_schemas() {
+        let tools = vec![
+            tool_spec("read", "read files", json!({"type": "object"})),
+            tool_spec("list_labels", "list labels", json!({"type": "object"})),
+            tool_spec(
+                "list_issues_by_label",
+                "query issues",
+                json!({"type": "object", "properties": {"label": {"type": "string"}}}),
+            ),
+        ];
+
+        // Single `name` keeps exact object shape.
+        let single = catalog_lookup(
+            &tools,
+            &json!({"name": "list_labels", "label": "Inspecting"}),
+        );
+        assert!(!single.is_error, "{}", single.text);
+        let parsed: Value = serde_json::from_str(&single.text).unwrap();
+        assert_eq!(parsed["name"], "list_labels");
+
+        // Multi-name `names` returns ordered deduplicated array of schemas in one call.
+        let many = catalog_lookup(
+            &tools,
+            &json!({"names": ["list_labels", "list_issues_by_label", "list_labels"], "label": "Inspecting"}),
+        );
+        assert!(!many.is_error, "{}", many.text);
+        let parsed_many: Value = serde_json::from_str(&many.text).unwrap();
+        let arr = parsed_many.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "list_labels");
+        assert_eq!(arr[1]["name"], "list_issues_by_label");
+
+        // Empty call with <= 8 additional tools auto-includes additional tool schemas alongside names.
+        let auto = catalog_lookup(&tools, &json!({"label": "Listing"}));
+        assert!(!auto.is_error, "{}", auto.text);
+        let parsed_auto: Value = serde_json::from_str(&auto.text).unwrap();
+        assert_eq!(
+            parsed_auto["names"],
+            json!(["read", "list_labels", "list_issues_by_label"])
+        );
+        assert_eq!(
+            parsed_auto["additional_schemas"].as_array().unwrap().len(),
+            2
+        );
+
+        // Passing > 8 additional tools falls back to name-only list unless include_schemas is true.
+        let mut many_extras = vec![tool_spec("read", "read", json!({}))];
+        for i in 0..9 {
+            many_extras.push(tool_spec(
+                format!("extra_{i}"),
+                "extra",
+                json!({"type": "object"}),
+            ));
+        }
+        let capped = catalog_lookup(&many_extras, &json!({"label": "Listing"}));
+        let parsed_capped: Value = serde_json::from_str(&capped.text).unwrap();
+        assert!(parsed_capped.is_array(), "{parsed_capped}");
+
+        let forced = catalog_lookup(
+            &many_extras,
+            &json!({"include_schemas": true, "label": "Listing"}),
+        );
+        let parsed_forced: Value = serde_json::from_str(&forced.text).unwrap();
+        assert_eq!(
+            parsed_forced["additional_schemas"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+
+        // Reject conflicting or unknown tool requests cleanly.
+        assert!(catalog_lookup(&tools, &json!({"name": "read", "names": ["read"]})).is_error);
+        assert!(catalog_lookup(&tools, &json!({"names": ["missing"]})).is_error);
     }
 }

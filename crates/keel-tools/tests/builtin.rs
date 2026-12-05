@@ -857,6 +857,34 @@ async fn search_without_context_keeps_the_existing_format() {
 }
 
 #[tokio::test]
+async fn search_defaults_to_twenty_five_matches_and_can_be_expanded() {
+    if std::process::Command::new("rg").arg("--version").output().is_err() {
+        eprintln!("skipping: rg is not installed");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("hits.txt"), "needle\n".repeat(40)).unwrap();
+    let registry = builtin::registry();
+    let context = context(&directory);
+
+    let limited = run(&registry, "search", json!({"pattern": "needle"}), &context).await;
+    assert!(!limited.is_error);
+    assert_eq!(limited.text.matches(":needle").count(), 25);
+    assert!(limited.text.contains("Default limit of 25 matches reached"));
+
+    let all = run(
+        &registry,
+        "search",
+        json!({"pattern": "needle", "max_results": 50}),
+        &context,
+    )
+    .await;
+    assert!(!all.is_error);
+    assert_eq!(all.text.matches(":needle").count(), 40);
+    assert!(!all.text.contains("Default limit"));
+}
+
+#[tokio::test]
 async fn search_context_shows_before_and_after_with_distinct_prefixes() {
     if std::process::Command::new("rg")
         .arg("--version")
@@ -1987,7 +2015,11 @@ async fn unscoped_workspace_tools_can_glob_read_write_edit_and_search_external_p
         "pub const OK: bool = true;\n"
     );
 
-    if std::process::Command::new("rg").arg("--version").output().is_ok() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         let search_out = run(
             &registry,
             "search",
@@ -1996,6 +2028,10 @@ async fn unscoped_workspace_tools_can_glob_read_write_edit_and_search_external_p
         )
         .await;
         assert!(!search_out.is_error, "{}", search_out.text);
-        assert!(search_out.text.contains("lib.rs:1:pub fn answer() -> i32 { 42 }"));
+        assert!(
+            search_out
+                .text
+                .contains("lib.rs:1:pub fn answer() -> i32 { 42 }")
+        );
     }
 }

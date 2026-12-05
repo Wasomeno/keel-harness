@@ -247,7 +247,7 @@ max_output_tokens = 32768
 tools = true
 images = true
 reasoning = true
-cache = false
+cache = true
 
 [[providers.models]]
 id = "grok-3-mini"
@@ -260,7 +260,7 @@ max_output_tokens = 16384
 tools = true
 images = true
 reasoning = false
-cache = false
+cache = true
 
 # ---------------------------------------------------------------------------
 # NeuralWatt

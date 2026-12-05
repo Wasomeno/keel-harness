@@ -38,6 +38,7 @@ use crate::hooks::{HookConfig, ToolHook};
 use crate::prompt::{PLAN_MODE_OFF_NOTICE, SYSTEM_PROMPT_SEPARATOR, plan_mode_prompt};
 use crate::session::Session;
 use crate::skills::SkillCatalog;
+use crate::subagent::sources::SourceLocations;
 use crate::subagent::{
     AGENT_TOOL_NAME, AgentTool, ParentSnapshot, SubagentConfig, SubagentEvent, SubagentRuntime,
 };
@@ -101,6 +102,7 @@ pub struct Harness {
     plan_mode_prompt_override: Option<String>,
     /// The plan-mode prompt appended to `session.system` at startup, if any.
     plan_prompt_in_system: Option<String>,
+    source_locations: Option<SourceLocations>,
 }
 
 #[derive(Debug)]
@@ -291,6 +293,7 @@ impl Harness {
             plan_mode_announced: None,
             plan_mode_prompt_override: None,
             plan_prompt_in_system: None,
+            source_locations: None,
         }
     }
 
@@ -499,6 +502,16 @@ impl Harness {
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
         self.max_turns = max_turns;
         self
+    }
+
+    pub(crate) fn enable_source_locations(&mut self) {
+        self.source_locations = Some(SourceLocations::default());
+    }
+
+    pub(crate) fn partial_source_locations(&self) -> Option<String> {
+        self.source_locations
+            .as_ref()
+            .and_then(SourceLocations::render)
     }
 
     pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
@@ -715,7 +728,7 @@ impl Harness {
             let calls = tool_calls(last.as_ref().expect("message was just stored"));
             if calls.is_empty() {
                 self.finish_turn_and_report(&mut on_event, None);
-                if self.test_loop && !self.verify_prompted {
+                if self.test_loop && !self.verify_prompted && turn < self.max_turns {
                     self.verify_prompted = true;
                     let status = self.session.test_status();
                     let tests_run = status.tests_run();
@@ -1189,20 +1202,17 @@ impl Harness {
                 true,
             );
         }
-        let summary = if call.name == code_mode::SCRIPT {
-            "run a bounded JavaScript tool script"
-        } else {
-            "look up script tool schemas"
-        };
+        let parsed_args = serde_json::from_str::<serde_json::Value>(&call.arguments);
+        let summary = code_call_summary(&call.name, parsed_args.as_ref().ok()).to_owned();
         let started = Instant::now();
         on_event(RunEvent::ToolStarted {
             call_id: call.id.as_str(),
             name: &call.name,
-            summary,
+            summary: &summary,
             arguments: &call.arguments,
         });
         let mut child_calls = 0usize;
-        let outcome = match serde_json::from_str::<serde_json::Value>(&call.arguments) {
+        let outcome = match parsed_args {
             Ok(args) if call.name == code_mode::SCRIPT => match parse_script_code(&args) {
                 Ok(code) => {
                     self.run_script(
@@ -1231,7 +1241,7 @@ impl Harness {
             self.budget.observe_call(
                 &call.name,
                 &call.arguments,
-                summary,
+                &summary,
                 &output,
                 outcome.is_error,
                 None,
@@ -1250,31 +1260,7 @@ impl Harness {
     }
 
     fn script_catalog(&self, args: &serde_json::Value) -> ToolOutcome {
-        let Some(obj) = args.as_object() else {
-            return ToolOutcome::error("script_tools expects an optional `name` string");
-        };
-        for (key, value) in obj {
-            match key.as_str() {
-                "name" | "label" if value.is_string() => {}
-                _ => return ToolOutcome::error("script_tools expects an optional `name` string"),
-            }
-        }
-        let tools = self.script_tools();
-        let schema = |spec: &ToolSpec| {
-            serde_json::json!({
-                "name": spec.name, "description": spec.description, "input_schema": spec.input_schema
-            })
-        };
-        match obj.get("name").and_then(|v| v.as_str()) {
-            None => ToolOutcome::ok(
-                serde_json::json!(tools.iter().map(|spec| &spec.name).collect::<Vec<_>>())
-                    .to_string(),
-            ),
-            Some(name) => tools.iter().find(|spec| spec.name == name).map_or_else(
-                || ToolOutcome::error("no script tool with that name is available"),
-                |spec| ToolOutcome::ok(schema(spec).to_string()),
-            ),
-        }
+        code_mode::catalog_lookup(&self.script_tools(), args)
     }
 
     async fn run_script<F>(
@@ -1378,6 +1364,16 @@ impl Harness {
                         "plan mode: `{}` is disabled while plan mode is active; \
                          use inspection tools or turn plan mode off before making changes",
                         call.name
+                    ))
+                } else if self.stays_native(&call.name)
+                    && self
+                        .configured_tools
+                        .iter()
+                        .any(|spec| spec.name == call.name)
+                {
+                    Some(format!(
+                        "`{}` is a top-level tool and cannot be called inside `script`; call `{}` directly",
+                        call.name, call.name
                     ))
                 } else if !self.script_tool_in_scope(&call.name) {
                     Some(
@@ -1684,6 +1680,14 @@ impl Harness {
             Some(limit) => code_mode::bounded_output(&raw_text, limit),
             None => truncate_output(&raw_text, self.limits.max_output_bytes),
         };
+        if !is_error && let Some(locations) = &mut self.source_locations {
+            locations.observe(
+                self.workspace.root(),
+                &prepared.name,
+                &prepared.arguments,
+                &text,
+            );
+        }
         let test_run = if self.test_loop || self.budget.is_enabled() {
             prepared
                 .test_command
@@ -1925,5 +1929,46 @@ pub fn short_limits(timeout: Duration) -> ToolLimits {
     ToolLimits {
         timeout,
         ..ToolLimits::default()
+    }
+}
+
+fn code_call_summary<'a>(name: &str, parsed: Option<&'a serde_json::Value>) -> &'a str {
+    let default_summary = if name == code_mode::SCRIPT {
+        "run a bounded JavaScript tool script"
+    } else {
+        "look up script tool schemas"
+    };
+    parsed
+        .and_then(|args| args.get("label"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(default_summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_call_summary_prefers_non_empty_label_over_default() {
+        let with_label = serde_json::json!({
+            "code": "1 + 1",
+            "label": "  Reading package metadata  "
+        });
+        assert_eq!(
+            code_call_summary(code_mode::SCRIPT, Some(&with_label)),
+            "Reading package metadata"
+        );
+
+        let blank_label = serde_json::json!({"label": "   "});
+        assert_eq!(
+            code_call_summary(code_mode::CATALOG, Some(&blank_label)),
+            "look up script tool schemas"
+        );
+        assert_eq!(
+            code_call_summary(code_mode::SCRIPT, None),
+            "run a bounded JavaScript tool script"
+        );
     }
 }

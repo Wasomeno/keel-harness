@@ -14,8 +14,8 @@ use futures_util::StreamExt;
 
 use keel_llm_route::{Client, RetryPolicy, Route};
 use keel_llm_types::{
-    CachePolicy, ErrorKind, LlmError, LlmEvent, Message, ReasoningEffort, RepairNote, ReplayTarget,
-    Request, StopReason, ToolChoice, ToolSpec, Usage, repair_transcript,
+    CachePolicy, Content, ErrorKind, LlmError, LlmEvent, Message, ReasoningEffort, RepairNote,
+    ReplayTarget, Request, StopReason, ToolChoice, ToolSpec, Usage, repair_transcript,
 };
 
 use crate::assemble::Assembler;
@@ -74,8 +74,17 @@ pub struct Session {
     pub temperature: Option<f32>,
     pub reasoning: Option<ReasoningEffort>,
     pub cache: CachePolicy,
+    /// Optional explicit prompt-cache routing key (for example a stable
+    /// per-conversation id). Passed through to every main request.
+    pub prompt_cache_key: Option<String>,
+    /// Optional soft compaction threshold in tokens. When set and lower than
+    /// `route.context_window`, threshold compaction triggers at this cap
+    /// instead of waiting for the full context window (for example to stay
+    /// below xAI's 200K long-context 2x pricing cliff).
+    pub compaction_threshold: Option<u32>,
     pub retry: RetryPolicy,
     sink: Option<Arc<dyn SessionSink>>,
+    tool_output_previews: bool,
     /// Compactions since the caller last drained them, oldest first. A single
     /// step can produce two: a threshold compaction followed by an overflow
     /// compaction during the replay.
@@ -140,8 +149,11 @@ impl Session {
             temperature: None,
             reasoning: None,
             cache: CachePolicy::Auto,
+            prompt_cache_key: None,
+            compaction_threshold: None,
             retry: RetryPolicy::default(),
             sink: None,
+            tool_output_previews: false,
             compactions: Vec::new(),
             compaction_usage: Usage::default(),
             test_status: TestStatus::default(),
@@ -161,6 +173,13 @@ impl Session {
     /// Attaches or replaces the session sink in place.
     pub fn set_sink(&mut self, sink: Arc<dyn SessionSink>) {
         self.sink = Some(sink);
+    }
+
+    /// Shorten oversized successful tool results on the wire. The caller must
+    /// expose `read_tool_output` backed by the original session log.
+    pub fn with_tool_output_previews(mut self) -> Self {
+        self.tool_output_previews = true;
+        self
     }
 
     /// Appends to history and tells the sink. Every history append goes through
@@ -253,6 +272,24 @@ impl Session {
         self
     }
 
+    /// Sets an explicit prompt-cache routing key (e.g., per-conversation id)
+    /// for protocols that send `prompt_cache_key`.
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if !key.trim().is_empty() {
+            self.prompt_cache_key = Some(key);
+        }
+        self
+    }
+
+    /// Sets a soft token threshold for pre-request compaction, clamped to the
+    /// route's context window. Useful for staying below provider long-context
+    /// pricing cliffs (e.g., xAI's 200K 2x tier).
+    pub fn with_compaction_threshold(mut self, tokens: u32) -> Self {
+        self.compaction_threshold = (tokens > 0).then_some(tokens);
+        self
+    }
+
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
         self
@@ -318,11 +355,37 @@ impl Session {
         self.pending_script_facts.merge(&facts);
     }
 
+    pub(crate) fn pending_script_facts(&self) -> &ObservedFacts {
+        &self.pending_script_facts
+    }
+
     /// History plus an injected memory block when a resumed or legacy summary
     /// did not already carry one. The block is request-scoped, not logged, so
     /// the persisted transcript keeps its original shape.
     fn history_with_working_memory(&self) -> Vec<Message> {
         let mut history = self.history.clone();
+        if self.tool_output_previews {
+            for part in history.iter_mut().flat_map(|message| &mut message.parts) {
+                if let Content::ToolResult {
+                    call_id,
+                    output,
+                    is_error: false,
+                } = &mut part.content
+                {
+                    const PREVIEW_BYTES: usize = 8 * 1024;
+                    if output.len() > PREVIEW_BYTES {
+                        let note = format!(
+                            "[Output preview. Read the recorded result with read_tool_output, call_id: {}.]",
+                            call_id.as_str()
+                        );
+                        let preview = keel_tools::truncate_output(output, PREVIEW_BYTES / 2);
+                        if preview.len() + note.len() + 2 <= PREVIEW_BYTES {
+                            *output = format!("{note}\n\n{preview}");
+                        }
+                    }
+                }
+            }
+        }
         if let Some(memory) = &self.working_memory {
             if memory.has_content()
                 && !history
@@ -533,6 +596,9 @@ impl Session {
         if let Some(effort) = self.reasoning {
             request = request.reasoning(effort);
         }
+        if let Some(key) = &self.prompt_cache_key {
+            request = request.prompt_cache_key(key.clone());
+        }
         request
     }
 
@@ -554,12 +620,23 @@ impl Session {
         })
     }
 
+    /// Effective token ceiling for threshold compaction: the soft threshold
+    /// when configured and smaller than the catalog context window, else the
+    /// catalog context window.
+    fn effective_compaction_window(&self) -> u64 {
+        let window = u64::from(self.route.context_window);
+        match self.compaction_threshold {
+            Some(threshold) if threshold > 0 => window.min(u64::from(threshold)),
+            _ => window,
+        }
+    }
+
     /// The M4 trigger rule: compact before the next request when the last
     /// reported input plus output plus this request's output budget reach the
-    /// catalog context window. With no reported usage yet (a fresh resume or
-    /// the first request), estimate the request instead.
+    /// effective compaction window. With no reported usage yet (a fresh resume
+    /// or the first request), estimate the request instead.
     fn should_compact(&self, pending: Option<&Message>) -> bool {
-        let window = u64::from(self.route.context_window);
+        let window = self.effective_compaction_window();
         if window == 0 || self.history.is_empty() {
             return false;
         }
@@ -655,9 +732,22 @@ impl Session {
             // The summary is a one-shot request over a different message list,
             // so the session's breakpoints cannot be reused and its policy
             // could produce warnings this path does not surface. Send no cache
-            // fields at all.
-            .cache(CachePolicy::None)
+            // fields unless the caller explicitly pinned a conversation cache
+            // routing key (e.g. xAI sticky routing).
+            .cache(if !self.cache.is_none() && self.prompt_cache_key.is_some() {
+                CachePolicy::Auto
+            } else {
+                CachePolicy::None
+            })
             .max_output_tokens(summary_output_tokens);
+        if !self.cache.is_none() {
+            if let Some(key) = &self.prompt_cache_key {
+                request = request.prompt_cache_key(key.clone());
+            }
+        }
+        if self.route.protocol.compat().supports_reasoning {
+            request = request.reasoning(ReasoningEffort::Low);
+        }
         if let Some(system) = &self.system {
             request = request.system(system.clone());
         }
@@ -741,7 +831,11 @@ impl Session {
             base.push(message.clone());
         }
         let base_input = estimate_request_input_tokens(self.system.as_deref(), &base, &self.tools);
-        let available = u64::from(window).saturating_sub(base_input.saturating_add(output));
+        let target_window = match reason {
+            CompactionReason::Threshold => self.effective_compaction_window(),
+            CompactionReason::Overflow => u64::from(window),
+        };
+        let available = target_window.saturating_sub(base_input.saturating_add(output));
         let user_budget = user_message_budget(window).min(available);
         let (view, kept_user_messages) =
             compacted_view_with_budget(&self.history, &summary_text, user_budget);

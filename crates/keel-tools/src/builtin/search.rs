@@ -13,6 +13,7 @@ pub struct SearchTool;
 /// Context is bounded: a large value must not turn one match into thousands
 /// of lines.
 const MAX_CONTEXT_LINES: usize = 20;
+const DEFAULT_MAX_RESULTS: usize = 25;
 
 #[derive(Deserialize)]
 struct SearchArguments {
@@ -43,7 +44,7 @@ impl Tool for SearchTool {
             "search",
             "Use when: finding where a string, symbol, or regular expression appears in file contents.\n\
              Prefer: `glob` to find files by name; `bash` for formats ripgrep cannot read, such as archives or binary files. Narrow the search with path or glob.\n\
-             Returns: `path:line:text` matches, up to max_results, honoring .gitignore. With context, before or after (0-20 lines each), surrounding lines appear as `path-line-text` and groups are separated by `--`, so a match still reads as `path:line:`. If nothing matches, says so and suggests checking the pattern, path, or glob filter.\n\
+             Returns: `path:line:text` matches, up to max_results (default 25), honoring .gitignore. With context, before or after (0-20 lines each), surrounding lines appear as `path-line-text` and groups are separated by `--`, so a match still reads as `path:line:`. If nothing matches, says so and suggests checking the pattern, path, or glob filter.\n\
              On failure: the error names the pattern and the reason (bad regex, bad glob, missing path, timeout), and gives the next step.",
             json!({
                 "type": "object",
@@ -52,7 +53,7 @@ impl Tool for SearchTool {
                     "path": {"type": "string", "description": "File or directory to search, relative to the workspace root."},
                     "glob": {"type": "string", "description": "Only search files matching this glob."},
                     "case_sensitive": {"type": "boolean", "description": "Defaults to true."},
-                    "max_results": {"type": "integer", "description": "Maximum matches to return."},
+                    "max_results": {"type": "integer", "description": "Maximum matches to return (default 25). Raise only when more matches are needed."},
                     "context": {"type": "integer", "description": "Lines before and after each match, 0-20."},
                     "before": {"type": "integer", "description": "Lines before each match, 0-20; overrides context."},
                     "after": {"type": "integer", "description": "Lines after each match, 0-20; overrides context."}
@@ -204,7 +205,7 @@ async fn search(arguments: Value, context: &ToolContext) -> Result<String, ToolE
         _ => {}
     }
 
-    let max = arguments.max_results.unwrap_or(200).clamp(1, 2000);
+    let max = arguments.max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, 2000);
     let wants_context = before > 0 || after > 0;
     let mut rendered = Vec::new();
     let mut rendered_matches = 0usize;
@@ -270,6 +271,11 @@ async fn search(arguments: Value, context: &ToolContext) -> Result<String, ToolE
 
     if rendered_matches == 0 {
         return Ok(no_matches(&arguments.pattern));
+    }
+    if arguments.max_results.is_none() && rendered_matches == max {
+        rendered.push(format!(
+            "[Default limit of {max} matches reached. Narrow the search or raise max_results if needed.]"
+        ));
     }
     Ok(truncate_output(
         &rendered.join("\n"),

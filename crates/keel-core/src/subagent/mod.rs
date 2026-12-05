@@ -5,6 +5,7 @@
 //! permissions, deadlines, and cancellation.
 
 pub mod catalog;
+pub(crate) mod sources;
 pub mod tool;
 pub mod worktree;
 
@@ -242,13 +243,14 @@ pub(crate) struct ParentSnapshot {
     pub tool_mode: ToolMode,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StoredSubagent {
     agent_name: String,
     route: Route,
     system: Option<String>,
     history: Vec<Message>,
     working_memory: Option<WorkingMemory>,
+    pending_script_facts: crate::working_memory::ObservedFacts,
     worktree: Option<WorktreeHandle>,
     in_use: bool,
     order: u64,
@@ -673,6 +675,7 @@ impl SubagentRuntime {
             if let Some(mem) = &prev.working_memory {
                 child_session.restore_working_memory(mem.clone());
             }
+            child_session.restore_script_facts(prev.pending_script_facts.clone());
             if let Some(log_dir) = &self.config.log_dir {
                 match SessionLog::open_with_state(log_dir, &subagent_id) {
                     Ok((log, _, _, _)) => {
@@ -750,6 +753,10 @@ impl SubagentRuntime {
             )
             .with_sandbox(parent.sandbox)
             .with_tool_mode(parent.tool_mode);
+
+        if definition.read_only {
+            child_harness.enable_source_locations();
+        }
 
         if let Some(log) = &child_log {
             child_harness = child_harness
@@ -935,6 +942,7 @@ impl SubagentRuntime {
             system: child_harness.session().system.clone(),
             history: child_harness.session().history.clone(),
             working_memory: child_harness.session().working_memory().cloned(),
+            pending_script_facts: child_harness.session().pending_script_facts().clone(),
             worktree: active_worktree.clone(),
             in_use: false,
             order: self.shared.next_seq.fetch_add(1, Ordering::Relaxed),
@@ -990,6 +998,11 @@ impl SubagentRuntime {
             .await
             .err();
 
+        let partial_sources = if stop == RunStop::MaxTurns && body_text.trim().is_empty() {
+            child_harness.partial_source_locations()
+        } else {
+            None
+        };
         let rendered = format_outcome(
             &subagent_id,
             &definition.name,
@@ -998,6 +1011,7 @@ impl SubagentRuntime {
             total_usage,
             worktree_outcome.as_ref(),
             &body_text,
+            partial_sources.as_deref(),
             stop_hook_err.as_deref(),
         );
 
@@ -1154,22 +1168,13 @@ impl SubagentRuntime {
                 ));
             }
             entry.in_use = true;
-            return Ok(StoredSubagent {
-                agent_name: entry.agent_name.clone(),
-                route: entry.route.clone(),
-                system: entry.system.clone(),
-                history: entry.history.clone(),
-                working_memory: entry.working_memory.clone(),
-                worktree: entry.worktree.clone(),
-                in_use: true,
-                order: entry.order,
-            });
+            return Ok(entry.clone());
         }
         drop(map);
 
         // Fallback: reload persisted child session log after a parent `--resume`.
         if let Some(log_dir) = &self.config.log_dir {
-            if let Ok((_, meta, messages, working_memory)) =
+            if let Ok((log, meta, messages, working_memory)) =
                 SessionLog::open_with_state(log_dir, id)
             {
                 let route = if meta.provider == parent.route.provider.as_str()
@@ -1201,6 +1206,7 @@ impl SubagentRuntime {
                     system: meta.system,
                     history: messages,
                     working_memory,
+                    pending_script_facts: log.pending_script_facts().clone(),
                     worktree: None,
                     in_use: true,
                     order: self.shared.next_seq.fetch_add(1, Ordering::Relaxed),
@@ -1209,19 +1215,7 @@ impl SubagentRuntime {
                     .sessions
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(
-                        id.to_owned(),
-                        StoredSubagent {
-                            agent_name: state.agent_name.clone(),
-                            route: state.route.clone(),
-                            system: state.system.clone(),
-                            history: state.history.clone(),
-                            working_memory: state.working_memory.clone(),
-                            worktree: None,
-                            in_use: true,
-                            order: state.order,
-                        },
-                    );
+                    .insert(id.to_owned(), state.clone());
                 return Ok(state);
             }
         }
@@ -1305,6 +1299,7 @@ fn format_outcome(
     usage: Usage,
     worktree: Option<&WorktreeOutcome>,
     body: &str,
+    partial_sources: Option<&str>,
     stop_hook_err: Option<&str>,
 ) -> String {
     let mut out = format!(
@@ -1337,9 +1332,13 @@ fn format_outcome(
     }
 
     if stop == RunStop::MaxTurns {
-        out.push_str("\nnote: subagent reached its turn limit; you can pass `resume: \"");
+        out.push_str("\nnote: subagent reached its turn limit. ");
+        if !body.trim().is_empty() || partial_sources.is_some() {
+            out.push_str("Use the evidence below first. ");
+        }
+        out.push_str("Resume only if a material question remains and is not cheaper to resolve directly. If needed, name that gap in `prompt`, pass `resume: \"");
         out.push_str(subagent_id);
-        out.push_str("\"` to continue if needed.");
+        out.push_str("\"`, and set `max_turns` to fit the gap.");
     }
 
     let trimmed = body.trim();
@@ -1348,6 +1347,10 @@ fn format_outcome(
         out.push_str(trimmed);
     } else {
         out.push_str("\n\n(subagent produced no final text output)");
+        if let Some(sources) = partial_sources {
+            out.push_str("\n\n");
+            out.push_str(sources);
+        }
     }
 
     if let Some(hook_err) = stop_hook_err {

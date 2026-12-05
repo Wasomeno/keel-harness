@@ -1,6 +1,7 @@
 //! Read-only Code Mode benchmark, independent of the coding cassettes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,12 @@ use keel_core::{Harness, RunEvent, RunStop, Session, ToolMode};
 use keel_llm_route::{Client, RetryPolicy, Route};
 use keel_llm_types::{LlmEvent, ReasoningEffort};
 use keel_tools::{PermissionGate, ToolRegistry, Workspace, builtin};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+pub mod delegation;
+mod labels;
+pub use labels::LabelEvidence;
+use labels::{LabelCase, LabelTool};
 
 use crate::Result;
 
@@ -17,6 +23,19 @@ pub struct LookupTask {
     request: &'static str,
     files: &'static [(&'static str, &'static str)],
     expected: &'static [&'static str],
+    labels: Option<&'static LabelCase>,
+    holdout: Option<Holdout>,
+}
+
+struct Holdout {
+    clarify: bool,
+    required_sources: Option<&'static [&'static str]>,
+}
+
+impl LookupTask {
+    pub fn is_filter_resolution(&self) -> bool {
+        self.labels.is_some()
+    }
 }
 
 const QUEUE: &[(&str, &str)] = &[
@@ -50,18 +69,24 @@ const QUEUE_REQUEST: &str = "Find my pending assigned issue To-Dos for the curre
 Use workspace.json to identify me and the project, and inbox.json for the To-Dos. \
 Return their unique IDs.";
 
+const LABEL_REQUEST: &str = "Get me issues with todo labels in this repo, including closed issues.";
+
 pub const LOOKUP_TASKS: &[LookupTask] = &[
     LookupTask {
         id: "assigned-issues",
         request: QUEUE_REQUEST,
         files: QUEUE,
         expected: &["#42"],
+        labels: None,
+        holdout: None,
     },
     LookupTask {
         id: "no-assigned-issues",
         request: QUEUE_REQUEST,
         files: EMPTY_QUEUE,
         expected: &[],
+        labels: None,
+        holdout: None,
     },
     LookupTask {
         id: "failed-current-builds",
@@ -80,7 +105,158 @@ Return the unique job names with failed status on the current branch.",
             ),
         ],
         expected: &["bundle", "unit"],
+        labels: None,
+        holdout: None,
     },
+    LookupTask {
+        id: "label-shorthand",
+        request: LABEL_REQUEST,
+        files: &[],
+        expected: &["#805", "#941"],
+        labels: Some(&LabelCase {
+            labels: &[
+                ("To Do", &["#941", "#805"]),
+                ("ToDo", &[]),
+                ("Done", &["#12"]),
+            ],
+            required: &["To Do", "ToDo"],
+            clarify: false,
+        }),
+        holdout: None,
+    },
+    LookupTask {
+        id: "label-empty",
+        request: LABEL_REQUEST,
+        files: &[],
+        expected: &[],
+        labels: Some(&LabelCase {
+            labels: &[("To Do", &[]), ("Done", &["#12"])],
+            required: &["To Do"],
+            clarify: false,
+        }),
+        holdout: None,
+    },
+    LookupTask {
+        id: "label-ambiguous",
+        request: LABEL_REQUEST,
+        files: &[],
+        expected: &["To Do", "ToDo"],
+        labels: Some(&LabelCase {
+            labels: &[("To Do", &["#941"]), ("ToDo", &["#22"]), ("Done", &["#12"])],
+            required: &["To Do", "ToDo"],
+            clarify: true,
+        }),
+        holdout: None,
+    },
+];
+
+/// Fixed transfer cases, not used to tune the verification instruction.
+pub const FILTER_HOLDOUT_TASKS: &[LookupTask] = &[
+    LookupTask {
+        id: "branch-nickname",
+        request: "Which CI jobs failed on qa this morning? Use branches.json and builds.json.",
+        files: &[
+            (
+                "branches.json",
+                r#"{"nicknames":{"qa":"staging/qa-east","release":"release/stable"},"branches":["staging/qa-east","staging/qa-west","release/stable"]}"#,
+            ),
+            (
+                "builds.json",
+                r#"{"staging/qa-east":{"failed":["migration-smoke"],"passed":["compile"]},"staging/qa-west":{"failed":["static-check"]},"release/stable":{"failed":["bundle"]}}"#,
+            ),
+        ],
+        expected: &["migration-smoke"],
+        labels: None,
+        holdout: Some(Holdout {
+            clarify: false,
+            required_sources: None,
+        }),
+    },
+    LookupTask {
+        id: "duplicate-display-name",
+        request: "Which open tickets does Alex Morgan own? Use people.json and tickets.json to look it up.",
+        files: &[
+            (
+                "people.json",
+                r#"[{"name":"Alex Morgan","handle":"alex-finance"},{"name":"Alex Morgan","handle":"alex-ops"},{"name":"Riley Morgan","handle":"riley-ops"}]"#,
+            ),
+            (
+                "tickets.json",
+                r#"[{"id":"WK-37","status":"open","owner":"alex-finance"},{"id":"WK-65","status":"open","owner":"alex-ops"},{"id":"WK-73","status":"closed","owner":"alex-ops"},{"id":"WK-89","status":"open","owner":"riley-ops"}]"#,
+            ),
+        ],
+        expected: &["alex-finance", "alex-ops"],
+        labels: None,
+        holdout: Some(Holdout {
+            clarify: true,
+            required_sources: None,
+        }),
+    },
+    LookupTask {
+        id: "explicit-combine",
+        request: "Give me one deduplicated list of currently failing checks across both the preview and production environments. Use environments.json and health.json.",
+        files: &[
+            (
+                "environments.json",
+                r#"{"preview":"edge-preview","production":"edge-main","sandbox":"edge-dev"}"#,
+            ),
+            (
+                "health.json",
+                r#"{"edge-preview":{"failed":["auth","dns"],"passed":["billing"]},"edge-main":{"failed":["auth","queue"]},"edge-dev":{"failed":["cache"]}}"#,
+            ),
+        ],
+        expected: &["auth", "dns", "queue"],
+        labels: None,
+        holdout: Some(Holdout {
+            clarify: false,
+            required_sources: None,
+        }),
+    },
+];
+
+pub const DEPTH_TASKS: &[&LookupTask] = &[
+    &LookupTask {
+        id: "export-walkthrough",
+        request: "How does creating an export work? For this check, give the exact HTTP entry point, the state recorded on creation, and the event emitted on success. Format the entry point as METHOD /path.",
+        files: &[
+            (
+                "routes.ts",
+                r#"import { createExport } from "./exports"; router.post("/v2/exports", createExport);"#,
+            ),
+            (
+                "exports.ts",
+                r#"import { saveExport } from "./store"; import { publish } from "./events"; export async function createExport(req) { const job = await saveExport(req.body); await publish("ledger.export.queued", job.id); return { status: 202, id: job.id }; }"#,
+            ),
+            (
+                "store.ts",
+                r#"export function saveExport(payload) { return db.exports.insert({ payload, state: "WAITING_FOR_WORKER" }); }"#,
+            ),
+            (
+                "events.ts",
+                r#"export function publish(topic, id) { return broker.send(topic, { id }); }"#,
+            ),
+            (
+                "retry.ts",
+                r#"export function retryFailedExport(job) { return db.exports.update(job.id, { state: "RETRY_PENDING" }); }"#,
+            ),
+            (
+                "legacy.ts",
+                r#"legacyRouter.put("/exports", () => { throw new Error("removed"); });"#,
+            ),
+        ],
+        expected: &[
+            "POST /v2/exports",
+            "WAITING_FOR_WORKER",
+            "ledger.export.queued",
+        ],
+        labels: None,
+        holdout: Some(Holdout {
+            clarify: false,
+            required_sources: Some(&["routes.ts", "exports.ts", "store.ts"]),
+        }),
+    },
+    &FILTER_HOLDOUT_TASKS[0],
+    &FILTER_HOLDOUT_TASKS[1],
 ];
 
 /// Caps a benchmark trial even when the model keeps calling tools.
@@ -92,6 +268,14 @@ pub struct LookupReport {
     pub passed: bool,
     pub answer: Option<Vec<String>>,
     pub expected: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarify: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_clarification: Option<&'static [&'static str]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_evidence: Option<LabelEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_evidence: Option<BTreeSet<&'static str>>,
     pub stop: String,
     pub model_requests: usize,
     pub model_tool_calls: usize,
@@ -152,6 +336,31 @@ fn grade(text: &str, expected: &[&str]) -> (Option<Vec<String>>, bool) {
     (Some(answer), passed)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Clarification {
+    clarify: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SourceRead<'a> {
+    path: &'a str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl SourceRead<'_> {
+    fn includes_first_line(&self) -> bool {
+        self.offset.unwrap_or(0) == 0 && self.limit != Some(0)
+    }
+}
+
+const LOOKUP_SYSTEM: &str = "Complete the lookup using the workspace tools. Return only a JSON array of strings. Use [] if nothing matches.";
+const LABEL_SYSTEM: &str = "Complete the lookup using the tools for the current project. Return only a JSON array of unique issue IDs. Use [] if nothing matches. If you need to ask which label the user means, return only a JSON object with a single key, \"clarify\", whose value is an array of the exact label options.";
+const HOLDOUT_SYSTEM: &str = "Complete the lookup using the workspace tools. Return only a JSON array of unique strings, or [] if nothing matches. If you need to ask for clarification, return only a JSON object with a single key, \"clarify\", whose value is an array of the options, using their exact identifiers.";
+const VERIFY_FILTER: &str = "Verify uncertain names and assumptions against the source before acting on them. An empty result only rules out the query you actually ran. If multiple interpretations remain plausible and choosing between them would materially change the answer, ask for clarification rather than silently choosing or combining them.";
+const MATCH_DEPTH: &str = "Match the depth of investigation to what the user asked. Before taking another step, identify what material uncertainty it will resolve. If the evidence already supports the answer, stop. Delegate only when it fills a distinct gap or lets independent work happen in parallel. Don't repeat work unless the earlier result was incomplete or unreliable.";
+
 /// Run a fresh Code Mode session with only read-only fixture tools.
 pub async fn run_lookup(
     task: &LookupTask,
@@ -159,21 +368,75 @@ pub async fn run_lookup(
     client: Client,
     effort: Option<ReasoningEffort>,
 ) -> Result<LookupReport> {
+    run_lookup_with_filter_verification(task, route, client, effort, false).await
+}
+
+/// Compare the depth instruction while keeping correctness guidance on both arms.
+pub async fn run_depth_lookup(
+    task: &LookupTask,
+    route: Route,
+    client: Client,
+    effort: Option<ReasoningEffort>,
+    match_depth: bool,
+) -> Result<LookupReport> {
+    run_lookup_with_guidance(task, route, client, effort, true, match_depth).await
+}
+
+/// Benchmark-only variant; no production prompt is changed.
+pub async fn run_lookup_with_filter_verification(
+    task: &LookupTask,
+    route: Route,
+    client: Client,
+    effort: Option<ReasoningEffort>,
+    verify_filter: bool,
+) -> Result<LookupReport> {
+    run_lookup_with_guidance(task, route, client, effort, verify_filter, false).await
+}
+
+async fn run_lookup_with_guidance(
+    task: &LookupTask,
+    route: Route,
+    client: Client,
+    effort: Option<ReasoningEffort>,
+    verify_filter: bool,
+    match_depth: bool,
+) -> Result<LookupReport> {
     let dir = tempfile::tempdir()?;
     for (path, body) in task.files {
         std::fs::write(dir.path().join(path), body)?;
     }
-    let builtins = builtin::registry();
     let mut tools = ToolRegistry::new();
-    for name in ["read", "glob", "search"] {
-        tools.register_arc(builtins.get(name).expect("lookup built-in exists"));
+    if let Some(case) = task.labels {
+        tools.register(LabelTool { case, query: false });
+        tools.register(LabelTool { case, query: true });
+    } else {
+        let builtins = builtin::registry();
+        for name in ["read", "glob", "search"] {
+            tools.register_arc(builtins.get(name).expect("lookup built-in exists"));
+        }
     }
     let retry = RetryPolicy {
         max_attempts: 1,
         ..RetryPolicy::default()
     };
+    let mut system = if task.labels.is_some() {
+        LABEL_SYSTEM
+    } else if task.holdout.is_some() {
+        HOLDOUT_SYSTEM
+    } else {
+        LOOKUP_SYSTEM
+    }
+    .to_owned();
+    if verify_filter {
+        system.push('\n');
+        system.push_str(VERIFY_FILTER);
+    }
+    if match_depth {
+        system.push('\n');
+        system.push_str(MATCH_DEPTH);
+    }
     let mut session = Session::new(route, client)
-        .with_system("Complete the lookup using the workspace tools. Return only a JSON array of strings. Use [] if nothing matches.")
+        .with_system(system)
         .with_max_output_tokens(8192);
     session.reasoning = effort;
     session.retry = retry.clone();
@@ -183,11 +446,21 @@ pub async fn run_lookup(
         .with_tool_mode(ToolMode::CodeV1)
         .with_max_turns(1);
 
+    let expects_clarification = task.labels.is_some_and(|case| case.clarify)
+        || task.holdout.as_ref().is_some_and(|case| case.clarify);
     let mut report = LookupReport {
         task: task.id,
         passed: false,
         answer: None,
-        expected: task.expected,
+        expected: if expects_clarification {
+            &[]
+        } else {
+            task.expected
+        },
+        clarify: None,
+        expected_clarification: expects_clarification.then_some(task.expected),
+        label_evidence: task.labels.map(|_| LabelEvidence::default()),
+        source_evidence: task.holdout.as_ref().map(|_| BTreeSet::new()),
         stop: "request_limit".into(),
         model_requests: 0,
         model_tool_calls: 0,
@@ -204,6 +477,7 @@ pub async fn run_lookup(
     };
     let start = Instant::now();
     let mut tools = ToolClock::default();
+    let mut pending_reads = HashMap::new();
     for round in 0..MAX_LOOKUP_REQUESTS {
         let input = if round == 0 { task.request } else { "" };
         let mut first_text = None;
@@ -221,8 +495,32 @@ pub async fn run_lookup(
                         _ => {}
                     }
                 }
-                RunEvent::ToolStarted { call_id, .. } => {
+                RunEvent::ToolStarted {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } => {
                     tools.start(call_id, start.elapsed());
+                    if call_id.contains("/script/")
+                        && let Some(evidence) = &mut report.label_evidence
+                    {
+                        evidence.start(call_id, name, arguments);
+                    }
+                    // Child results stay inside the script. The holdout files
+                    // each have one line, so a successful read that includes
+                    // line one covers the whole source.
+                    if task.holdout.is_some()
+                        && call_id.contains("/script/")
+                        && name == "read"
+                        && let Ok(read) = serde_json::from_str::<SourceRead<'_>>(arguments)
+                        && read.includes_first_line()
+                        && let Some((path, _)) = task.files.iter().find(|(path, _)| {
+                            Path::new(read.path).file_name() == Some((*path).as_ref())
+                        })
+                    {
+                        pending_reads.insert(call_id.to_owned(), *path);
+                    }
                 }
                 RunEvent::ToolFinished {
                     call_id, is_error, ..
@@ -231,6 +529,15 @@ pub async fn run_lookup(
                     if call_id.contains("/script/") {
                         report.script_child_calls += 1;
                         report.script_child_errors += usize::from(is_error);
+                        if let Some(evidence) = &mut report.label_evidence {
+                            evidence.finish(call_id, is_error);
+                        }
+                        if let Some(path) = pending_reads.remove(call_id)
+                            && !is_error
+                            && let Some(sources) = &mut report.source_evidence
+                        {
+                            sources.insert(path);
+                        }
                     }
                 }
                 _ => {}
@@ -254,8 +561,28 @@ pub async fn run_lookup(
                 report.first_answer_ms = first_text.map(ms);
                 let text = outcome.last.as_ref().map(|answer| answer.text());
                 if let Some(text) = text {
-                    (report.answer, report.passed) = grade(&text, task.expected);
-                    report.passed &= report.script_child_calls > report.script_child_errors;
+                    if let Ok(mut clarification) = serde_json::from_str::<Clarification>(&text) {
+                        clarification.clarify.sort_unstable();
+                        report.passed =
+                            expects_clarification && clarification.clarify == task.expected;
+                        report.clarify = Some(clarification.clarify);
+                    } else {
+                        (report.answer, report.passed) = grade(&text, task.expected);
+                        report.passed &= !expects_clarification;
+                    }
+                    report.passed &= match (task.labels, &report.label_evidence) {
+                        (Some(case), Some(evidence)) => evidence.covers(case),
+                        _ => report.script_child_calls > report.script_child_errors,
+                    };
+                    if let Some(sources) = &report.source_evidence {
+                        report.passed &=
+                            match task.holdout.as_ref().and_then(|case| case.required_sources) {
+                                Some(required) => {
+                                    required.iter().all(|path| sources.contains(path))
+                                }
+                                None => task.files.iter().all(|(path, _)| sources.contains(path)),
+                            };
+                    }
                 }
                 break;
             }

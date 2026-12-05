@@ -296,6 +296,8 @@ fn is_test_script(name: &str) -> bool {
             | "run_tests.py"
             | "runtest.py"
             | "test.py"
+            | "check.py"
+            | "check.sh"
     )
 }
 
@@ -597,6 +599,8 @@ Destroying test database for alias 'default'...
             "tox -e py311",
             "npx vitest run",
             "./tests/run_tests.sh",
+            "python3 tests/check.py",
+            "./scripts/check.sh",
             "timeout 60 python3 -m unittest discover",
             "cd repo && pytest",
             "FOO=1 pytest",

@@ -1009,6 +1009,64 @@ async fn code_mode_accepts_optional_labels_and_keeps_native_ui_tools() {
 }
 
 #[tokio::test]
+async fn code_mode_explains_when_a_top_level_native_tool_is_called_inside_script() {
+    struct NativeStub;
+    impl Tool for NativeStub {
+        fn name(&self) -> &str {
+            "keel-ui__task_steps"
+        }
+        fn spec(&self) -> keel_llm_types::ToolSpec {
+            keel_tools::tool_spec(
+                "keel-ui__task_steps",
+                "task steps",
+                json!({"type": "object"}),
+            )
+        }
+        fn summarize(&self, _: &Value) -> String {
+            "task steps".to_owned()
+        }
+        fn execute<'a>(
+            &'a self,
+            _: Value,
+            _: &'a keel_tools::ToolContext,
+        ) -> keel_tools::ToolFuture<'a> {
+            Box::pin(async { keel_tools::ToolOutcome::ok("ok") })
+        }
+    }
+
+    let provider = FauxProvider::start(vec![
+        script_turn(r#"tool("keel-ui__task_steps", {}).text"#),
+        answer_turn("done"),
+    ])
+    .await;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut registry = keel_tools::builtin::registry();
+    registry.register(NativeStub);
+
+    let mut harness = build(
+        provider.url().to_owned(),
+        registry,
+        PermissionGate::AllowAll,
+        directory.path(),
+    )
+    .with_tool_mode(ToolMode::CodeV1)
+    .with_native_tools(["keel-ui__task_steps".to_owned()]);
+
+    let outcome = harness.run("test", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+
+    let requests = provider.requests().await;
+    let second_req = requests[1].json().to_string();
+    assert!(
+        second_req.contains(
+            "`keel-ui__task_steps` is a top-level tool and cannot be called inside `script`"
+        ),
+        "{second_req}"
+    );
+}
+
+#[tokio::test]
 async fn parallel_safe_tools_run_concurrently_and_keep_call_order() {
     let provider = FauxProvider::start(vec![
         tool_turn_many(&[

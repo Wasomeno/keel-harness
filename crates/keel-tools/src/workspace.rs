@@ -1419,7 +1419,9 @@ mod tests {
         let external = outside.path().join("nested").join("code.rs");
         let external_str = external.to_str().unwrap();
         workspace.validate_path(external_str).unwrap();
-        workspace.write_file(external_str, b"fn main() {}\n").unwrap();
+        workspace
+            .write_file(external_str, b"fn main() {}\n")
+            .unwrap();
 
         let mut buf = String::new();
         workspace

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{heading}} · Keel</title>
+  <style>
+    /* Match the Keel window, floating, input, border, and text tokens. */
+    :root {
+      color-scheme: light dark;
+      --window: #f7f4ee;
+      --floating: #eeeae4;
+      --input: #e8e3da;
+      --border: #1e1d1b1a;
+      --text: #1e1d1b;
+      --muted: #615c54;
+      --success: #1f7a3c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --window: #161618;
+        --floating: #1c1c1e;
+        --input: #1c1c1f;
+        --border: #ffffff14;
+        --text: #ededef;
+        --muted: #a1a1aa;
+        --success: #3fb950;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      min-height: 100dvh;
+      margin: 0;
+      padding: 1rem;
+      background: var(--floating);
+      color: var(--text);
+      font: .8125rem/1.125rem -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    }
+    .panel {
+      width: 100%;
+      max-width: 28rem;
+      border: 1px solid var(--border);
+      border-radius: .875rem;
+      background: var(--window);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      gap: .75rem;
+      padding: .875rem 1.25rem;
+      border-block-end: 1px solid var(--border);
+    }
+    .brand, h1 {
+      font-size: .9375rem;
+      line-height: 1.25rem;
+      font-weight: 600;
+    }
+    main { padding: 1.25rem; }
+    h1 { margin: 0; }
+    .hint, .section-label, .status, .context {
+      color: var(--muted);
+      font-size: .75rem;
+      line-height: 1rem;
+    }
+    .hint { margin: .25rem 0 1.25rem; }
+    .section-label {
+      margin: 0 0 .5rem;
+      font-weight: 500;
+    }
+    .provider-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: .75rem;
+      padding: .75rem 1rem;
+      border: 1px solid var(--border);
+      border-radius: .625rem;
+    }
+    .provider {
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+    }
+    .mark {
+      display: grid;
+      place-items: center;
+      width: 1.75rem;
+      height: 1.75rem;
+      border: 1px solid var(--border);
+      border-radius: .375rem;
+      background: var(--input);
+      font-weight: 600;
+    }
+    .mark svg { width: .9375rem; height: .9375rem; }
+    .status {
+      display: flex;
+      align-items: center;
+      gap: .375rem;
+      margin-inline-start: auto;
+    }
+    .status svg { width: .8125rem; height: .8125rem; color: var(--success); }
+  </style>
+</head>
+<body data-provider="{{provider_id}}">
+  <div class="panel">
+    <header><span class="brand">Keel</span><span class="context">Accounts</span></header>
+    <main>
+      <h1>{{heading}}</h1>
+      <p class="hint">Authentication complete. You can close this tab and return to Keel.</p>
+      <section aria-labelledby="provider-label">
+        <h2 class="section-label" id="provider-label">Model providers</h2>
+        <div class="provider-row">
+          <span class="provider"><span class="mark" aria-hidden="true">{{provider_mark}}</span>{{provider_name}}</span>
+          <span class="status">
+            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>
+            Signed in
+          </span>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

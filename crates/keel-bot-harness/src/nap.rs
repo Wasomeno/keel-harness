@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use keel_core::Session;
 use keel_llm_route::{Client, Route};
-use keel_llm_types::{CachePolicy, Usage};
+use keel_llm_types::{CachePolicy, ReasoningEffort, Usage};
 use keel_optmem::{
     BlockRange, NapError, NapFuture, NapSummarizer, NapTask, OptMemError, OptMemStore,
     validate_entry_text,
@@ -75,6 +75,9 @@ impl RouteNapSummarizer {
         let mut session = Session::new(self.route.clone(), self.client.clone())
             .with_cache(CachePolicy::None)
             .with_max_output_tokens(256);
+        if self.route.protocol.compat().supports_reasoning {
+            session = session.with_reasoning(ReasoningEffort::Low);
+        }
         session.system = Some(NAP_SYSTEM_PROMPT.to_owned());
 
         let outcome = tokio::time::timeout(self.timeout, session.step(Some(prompt)))

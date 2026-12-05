@@ -1,6 +1,6 @@
 //! Transport tests driven by the scripted faux provider.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -8,11 +8,11 @@ use keel_llm_protocol::anthropic_messages::AnthropicMessages;
 use keel_llm_protocol::openai_chat::OpenAiChat;
 use keel_llm_protocol::openai_responses::OpenAiResponses;
 use keel_llm_route::{
-    Auth, Client, CredentialRef, EventStream, Framing, RetryPolicy, Route, SecretResolver,
+    Auth, CacheProbe, Client, CredentialRef, EventStream, Framing, RetryPolicy, Route, SecretResolver,
 };
 use keel_llm_types::{
     CacheBreakpoint, CacheObject, CachePolicy, Compat, ErrorKind, LlmError, LlmEvent, Message,
-    ProtocolId, Request, StopReason,
+    ProtocolId, Request, StopReason, ToolChoice, ToolSpec,
 };
 use keel_testkit::{Chunk, FauxProvider, Turn};
 
@@ -446,6 +446,56 @@ async fn a_complete_turn_ends_without_waiting_for_the_body_to_close() {
 
     assert!(saw_done, "the terminal event must reach the caller");
     assert_eq!(provider.request_count().await, 1);
+}
+
+#[tokio::test]
+async fn cache_probe_compares_successive_requests_and_keeps_side_requests_separate() {
+    let completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":2000,\"input_tokens_details\":{\"cached_tokens\":1536},\"output_tokens\":12}}}\n\n";
+    let provider =
+        FauxProvider::start((0..4).map(|_| Turn::sse(vec![Chunk::text(completed)]))).await;
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&reports);
+    let probe = Arc::new(CacheProbe::new(move |report| sink.lock().unwrap().push(report)));
+    let route = responses_route(provider.url());
+    let baseline = request().system("Original instructions");
+    let side = request()
+        .messages(vec![Message::user("Summarize progress")])
+        .tool_choice(ToolChoice::None);
+    let extended = baseline.clone()
+        .messages(vec![Message::user("hi"), Message::user("Follow-up")]);
+    let changed = extended.clone()
+        .messages(vec![Message::user("Changed history"), Message::user("Follow-up")])
+        .system("Changed instructions")
+        .max_output_tokens(1234)
+        .tools(vec![ToolSpec {
+            name: "read".into(),
+            description: "Read a file".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+        }]);
+    for request in [baseline, side, extended, changed] {
+        // Match the app's lifecycle: a new transport can share the chat's baseline.
+        let client = Client::new().unwrap().with_cache_probe(Arc::clone(&probe));
+        let mut stream = client.stream(&route, &request).await.unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 4);
+    assert_eq!(reports[0].usage.input_tokens, 2000);
+    assert_eq!(reports[0].usage.cache_read_tokens, 1536);
+    assert_eq!(reports[0].usage.output_tokens, 12);
+    assert!(reports[0].previous_age.is_none());
+    assert!(!reports[1].main_request);
+    assert!(reports[2].previous_input_is_prefix);
+    assert!(reports[2].previous_age.is_some());
+    assert!(!reports[2].instructions_changed);
+    assert!(!reports[2].tools_changed);
+    assert!(!reports[2].settings_changed);
+    assert!(!reports[3].previous_input_is_prefix);
+    assert!(reports[3].instructions_changed);
+    assert!(reports[3].tools_changed);
+    assert!(reports[3].settings_changed);
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use std::time::Duration;
 use keel_core::store::{self, SessionLog, SessionMeta};
 use keel_core::{
     Harness, HookConfig, RunEvent, RunStop, Session, SubagentCatalog, SubagentConfig,
-    SubagentDefinition, SubagentEvent, SubagentSource, WorkspaceIsolation,
+    SubagentDefinition, SubagentEvent, SubagentSource, ToolMode, WorkspaceIsolation,
 };
 use keel_llm_catalog::Catalog;
 use keel_llm_protocol::openai_chat::OpenAiChat;
@@ -116,6 +116,98 @@ fn init_git_repo(dir: &Path) {
     std::fs::write(dir.join("notes.txt"), "initial\n").unwrap();
     run(&["add", "notes.txt"]);
     run(&["commit", "-m", "initial commit"]);
+}
+
+#[tokio::test]
+async fn capped_explore_hands_source_locations_back_to_parent() {
+    for mode in [ToolMode::Direct, ToolMode::CodeV1] {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("routes.ts"),
+            "export const createRoute = RAW_TOKEN;\n",
+        )
+        .unwrap();
+        let child = match mode {
+            ToolMode::Direct => tool_turn("child", "read", r#"{"path":"routes.ts"}"#),
+            ToolMode::CodeV1 => tool_turn(
+                "child",
+                "script",
+                r#"{"code":"tool('read', {path: 'missing.ts'}); tool('search', {pattern: 'createRoute', path: 'routes.ts'}); return 'done';","label":"Locating the creation route"}"#,
+            ),
+        };
+        let provider = FauxProvider::start(vec![
+            tool_turn(
+                "parent",
+                "agent",
+                r#"{"agent":"explore","prompt":"Find the creation route","max_turns":1}"#,
+            ),
+            child,
+            answer_turn("Parent done."),
+        ])
+        .await;
+        let mut harness = Harness::new(
+            Session::new(route(provider.url().into()), Client::new().unwrap()),
+            Arc::new(builtin::registry()),
+            Workspace::open(workspace.path()).unwrap(),
+        )
+        .with_permissions(PermissionGate::AllowAll)
+        .with_tool_mode(mode)
+        .with_subagents(SubagentConfig::default());
+        let outcome = harness.run("Find the route", |_| {}).await.unwrap();
+        assert_eq!(outcome.stop, RunStop::EndTurn);
+        let requests = provider.requests().await;
+        assert_eq!(requests.len(), 3, "handoff must not add a model call");
+        let initial = requests[0].json();
+        let system = initial["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("specific unresolved question"), "{system}");
+        let agent = initial["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "agent")
+            .unwrap();
+        let description = agent["function"]["description"].as_str().unwrap();
+        assert!(
+            description.contains("Use evidence already returned"),
+            "{description}"
+        );
+        let resume = agent["function"]["parameters"]["properties"]["resume"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(resume.contains("max_turns"), "{resume}");
+        let request = requests[2].json();
+        let handoff = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["tool_call_id"] == "parent")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(handoff.contains("status: max_turns"), "{handoff}");
+        assert!(handoff.contains("Partial source locations"), "{handoff}");
+        assert!(
+            handoff.contains("Use the evidence below first."),
+            "{handoff}"
+        );
+        assert!(handoff.contains("material question"), "{handoff}");
+        assert!(
+            handoff.contains("`resume: \"sa-001\"`") && handoff.contains("`max_turns`"),
+            "{handoff}"
+        );
+        assert!(
+            handoff.contains(if mode == ToolMode::CodeV1 {
+                "routes.ts:1"
+            } else {
+                "routes.ts"
+            }),
+            "{handoff}"
+        );
+        assert!(
+            !handoff.contains("missing.ts") && !handoff.contains("RAW_TOKEN"),
+            "{handoff}"
+        );
+    }
 }
 
 #[tokio::test]

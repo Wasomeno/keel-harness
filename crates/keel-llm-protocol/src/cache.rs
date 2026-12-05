@@ -23,15 +23,21 @@ pub(crate) fn add_openai_cache_fields(
         return;
     }
 
-    body.insert(
-        "prompt_cache_key".to_owned(),
-        json!(prompt_cache_key(
-            protocol,
-            request.model.as_str(),
-            request.system.as_deref(),
-            &request.tools,
-        )),
-    );
+    let key = request
+        .prompt_cache_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            prompt_cache_key(
+                protocol,
+                request.model.as_str(),
+                request.system.as_deref(),
+                &request.tools,
+            )
+        });
+    body.insert("prompt_cache_key".to_owned(), json!(key));
 
     if let Some(object) = request.cache.object() {
         warn_unsupported_object(protocol, object, warnings);

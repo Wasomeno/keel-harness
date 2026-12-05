@@ -41,12 +41,8 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     /// Fallback effort stops when a reasoning-capable model does not list
     /// explicit per-model `reasoning_levels` in the catalog.
-    pub const DEFAULT_LEVELS: &'static [Self] = &[
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-    ];
+    pub const DEFAULT_LEVELS: &'static [Self] =
+        &[Self::Minimal, Self::Low, Self::Medium, Self::High];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -87,6 +83,10 @@ pub struct Request {
     pub temperature: Option<f32>,
     pub reasoning: Option<ReasoningEffort>,
     pub cache: CachePolicy,
+    /// Optional explicit prompt-cache routing key (for example a stable
+    /// per-conversation id). When `None`, protocols that use a cache key
+    /// derive a deterministic hash from the prefix.
+    pub prompt_cache_key: Option<String>,
 }
 
 impl Request {
@@ -101,6 +101,7 @@ impl Request {
             temperature: None,
             reasoning: None,
             cache: CachePolicy::Auto,
+            prompt_cache_key: None,
         }
     }
 
@@ -141,6 +142,11 @@ impl Request {
 
     pub fn cache(mut self, policy: CachePolicy) -> Self {
         self.cache = policy;
+        self
+    }
+
+    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(key.into());
         self
     }
 }

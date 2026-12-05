@@ -76,16 +76,18 @@ impl Tool for AgentTool {
         tool_spec(
             AGENT_TOOL_NAME,
             format!(
-                "Use when: a task benefits from an isolated context window or parallel execution—such \
-                 as exploring unfamiliar subsystems, tracing dependencies across many files, planning \
-                 a change, or implementing an independent subtask.\n\
-                 Prefer: calling `read`, `search`, or `glob` directly for a single known file or quick \
-                 lookup. Always pass `agent` explicitly (use `explore` for read-only research so \
-                 multiple calls in one turn execute concurrently). Use `isolation: \"worktree\"` when \
-                 running multiple write subagents in parallel on a git repository, and `resume` with \
-                 a returned `subagent_id` for follow-ups.\n\
+                "Use for independent work that can run in parallel or a specific unresolved question \
+                 that benefits from an isolated context. Work directly when that takes less work. \
+                 Use evidence already returned before calling another subagent or resuming one, and \
+                 do not re-read files a subagent already verified unless a concrete gap remains or \
+                 you need exact text to edit.\n\
+                 Always pass `agent` explicitly for new calls (use `explore` for read-only research, \
+                 and emit independent `agent` calls together in the same turn so they run concurrently). \
+                 Use `isolation: \"worktree\"` when running multiple write subagents in parallel on a git \
+                 repository.\n\
                  Returns: `subagent_id`, status, turn/token counts, optional worktree branch/diff, and \
-                 the subagent's concise final summary. Configured agents: {names}.\n\
+                 a final summary when available. A capped read-only run may return partial source \
+                 locations instead. Configured agents: {names}.\n\
                  On failure: unknown agent names list available agents; disallowed modes (such as write \
                  agents during plan mode) explain why and how to adjust the call."
             ),
@@ -103,7 +105,7 @@ impl Tool for AgentTool {
                     },
                     "resume": {
                         "type": "string",
-                        "description": "Optional `subagent_id` returned by an earlier call (for example `sa-001`) to continue that subagent with its previous conversation history."
+                        "description": "Continue a returned subagent_id with its existing history. Resume only for a named gap that could change the answer and is not cheaper to resolve directly. Name the gap in prompt and set max_turns to fit it."
                     },
                     "isolation": {
                         "type": "string",

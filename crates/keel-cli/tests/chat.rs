@@ -2617,10 +2617,7 @@ async fn chat_defaults_to_code_mode_and_runs_full_workspace_script() {
 
     let requests = provider.requests().await;
     assert_eq!(requests.len(), 2);
-    assert_eq!(
-        tool_names(&requests[0].json()),
-        ["view_image", "script"]
-    );
+    assert_eq!(tool_names(&requests[0].json()), ["view_image", "script"]);
     let second = requests[1].json().to_string();
     assert!(second.contains("all-good"), "{second}");
     assert!(!second.contains("INTERMEDIATE_SECRET"), "{second}");
@@ -2678,10 +2675,7 @@ async fn tool_mode_env_and_flag_precedence_and_invalid_env_validation() {
     let requests = provider.requests().await;
     assert_eq!(requests.len(), 2);
     assert_eq!(tool_names(&requests[0].json()), BUILTIN_TOOLS);
-    assert_eq!(
-        tool_names(&requests[1].json()),
-        ["view_image", "script"]
-    );
+    assert_eq!(tool_names(&requests[1].json()), ["view_image", "script"]);
 }
 
 #[tokio::test]
@@ -2720,10 +2714,7 @@ async fn chat_default_code_mode_plan_blocks_writes_and_allows_reads() {
 
     let requests = provider.requests().await;
     assert_eq!(requests.len(), 2);
-    assert_eq!(
-        tool_names(&requests[0].json()),
-        ["view_image", "script"]
-    );
+    assert_eq!(tool_names(&requests[0].json()), ["view_image", "script"]);
     assert!(requests[1].json().to_string().contains("plan-ok"));
     let bash_available = keel_tools::plan_sandbox_supported();
     assert!(

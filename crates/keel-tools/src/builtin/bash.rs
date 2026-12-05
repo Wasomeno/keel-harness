@@ -221,6 +221,8 @@ impl BashTool {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            command.process_group(0);
 
             // Windows Python defaults to the ANSI code page when its output is
             // a pipe, so non-ASCII text arrives as replacement characters.
@@ -339,11 +341,16 @@ impl BashTool {
             }
         };
 
+        let mut pg_guard = ProcessGroupGuard::from_child(&child);
+
         let output = tokio::select! {
             _ = context.cancel.cancelled() => return Err(ToolError::Cancelled),
             result = tokio::time::timeout(timeout, crate::process::wait_with_output(child)) => {
                 match result {
-                    Ok(Ok(output)) => output,
+                    Ok(Ok(output)) => {
+                        pg_guard.disarm();
+                        output
+                    }
                     Ok(Err(error)) => {
                         return Err(ToolError::Io(format!(
                             "bash failed while running `{}`: {error}; the command may have been interrupted",
@@ -588,6 +595,44 @@ struct RecordedCwd {
     cwd: Option<PathBuf>,
     /// Whether the recorded start directory could not be entered.
     fallback: bool,
+}
+
+/// Keeps a spawned `bash` call's Unix process group bounded to the tool call
+/// lifetime so cancellations, timeouts, or aborted futures tear down any
+/// descendant processes together with the shell.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<rustix::process::Pid>,
+}
+
+impl ProcessGroupGuard {
+    fn from_child(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        Self {
+            #[cfg(unix)]
+            pgid,
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
 }
 
 /// Command output keeps LF on every platform. Git Bash passes through what a
@@ -1024,6 +1069,51 @@ mod tests {
             "the next call did not start in the recorded directory:\n{}",
             third.text
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_bash_kills_descendant_processes() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("child.pid");
+        let context = context(&directory, Duration::from_secs(10));
+        let token = context.cancel.clone();
+        let tool = BashTool::new();
+        let cmd = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
+        let handle =
+            tokio::spawn(async move { tool.run(json!({ "command": cmd }), &context).await });
+
+        // Wait until the grandchild PID is written.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let child_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for child pid file"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        token.cancel();
+        let result = handle.await.expect("bash task join");
+        assert!(matches!(result, Err(ToolError::Cancelled)));
+
+        let pid = rustix::process::Pid::from_raw(child_pid).expect("valid pid");
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if rustix::process::test_kill_process(pid).is_err() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "grandchild process {child_pid} survived bash cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(windows)]

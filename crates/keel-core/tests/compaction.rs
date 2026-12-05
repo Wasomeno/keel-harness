@@ -208,6 +208,66 @@ fn build_anthropic_session(provider: &FauxProvider, window: u32, output: u32) ->
     )
 }
 
+#[tokio::test]
+async fn tool_output_preview_shrinks_the_wire_without_changing_saved_results() {
+    let provider = FauxProvider::start(vec![text_turn("done"), text_turn("next")]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let meta = SessionMeta::new("preview", "test", "gpt-4.1", "openai-chat");
+    let log = Arc::new(SessionLog::create(directory.path(), &meta).unwrap());
+    let mut session = build_session(&provider, 1_000_000, 1_000)
+        .with_sink(log.clone())
+        .with_tool_output_previews();
+    let source = Source {
+        protocol: ProtocolId::OpenAiChat,
+        provider: "test".into(),
+        model: "gpt-4.1".into(),
+    };
+    let long = format!("exit: 0\n{}\nfinal line", "é".repeat(10_000));
+    let failure = format!("exit: 1\n{}", "x".repeat(9_000));
+    session.push_message(Message::user("Run the checks."));
+    for (id, output, is_error) in [
+        ("success", long.as_str(), false),
+        ("failure", failure.as_str(), true),
+        ("short", "exit: 0", false),
+    ] {
+        session.push_message(Message::assistant(vec![Part::tool_call(
+            id.into(),
+            "bash",
+            "{}",
+            source.clone(),
+        )]));
+        session.push_message(
+            Message::new(keel_llm_types::Role::User)
+                .with_part(Part::tool_result(id.into(), output, is_error)),
+        );
+    }
+    session.step(Some("What happened?")).await.unwrap();
+    session.step(Some("Anything else?")).await.unwrap();
+    let requests = provider.requests().await;
+    let outputs = |request| {
+        messages(&body(request))
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let sent = outputs(&requests[0]);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].len() <= 8 * 1024);
+    assert!(sent[0].contains("read_tool_output, call_id: success"));
+    assert!(sent[0].contains("exit: 0"));
+    assert!(sent[0].ends_with("final line"));
+    assert_ne!(sent[0], long);
+    assert_eq!(sent[1], format!("ERROR: {failure}"));
+    assert_eq!(sent[2], "exit: 0");
+    assert_eq!(sent, outputs(&requests[1]));
+    assert_eq!(
+        store::read_tool_output(log.path(), "success").unwrap(),
+        Some(long)
+    );
+    assert_eq!(store::read_tool_output(log.path(), "missing").unwrap(), None);
+}
+
 #[test]
 fn kept_user_messages_stay_strictly_under_the_budget() {
     let oldest = Message::user("old");

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use keel_llm_types::{CachePolicy, Message, Usage};
+use keel_llm_types::{CachePolicy, Content, Message, Usage};
 use serde::{Deserialize, Serialize};
 
 use crate::code_mode::{ScriptToolRecord, ToolMode};
@@ -619,6 +619,26 @@ impl keel_tools::SessionState for SessionLog {
 pub fn read(path: &Path) -> Result<(SessionMeta, Vec<Message>), StoreError> {
     let stored = read_state(path)?;
     Ok((stored.meta, stored.messages))
+}
+
+/// Look up the original tool result by call ID, including results before a
+/// compaction. The path is the host-selected log for the current session.
+pub fn read_tool_output(path: &Path, id: &str) -> Result<Option<String>, StoreError> {
+    let file = open_no_follow(path, false, false, true)?;
+    let mut output = None;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|error| io(path, error))?;
+        if let Ok(Record::Message { message, .. }) = serde_json::from_str::<Record>(&line) {
+            for part in message.parts {
+                if let Content::ToolResult { call_id, output: result, .. } = part.content {
+                    if call_id.as_str() == id {
+                        output = Some(result);
+                    }
+                }
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// Reads a log and returns the working memory attached to its latest

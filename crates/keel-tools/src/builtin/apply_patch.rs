@@ -268,6 +268,18 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), ToolError> 
             ));
         }
         match line.chars().next() {
+            None => {
+                if old_no_newline || new_no_newline {
+                    return Err(parse_error(
+                        index + 1,
+                        "`\\ No newline at end of file` must follow the last line on its side of the hunk",
+                    ));
+                }
+                body.push(HunkLine::Context(String::new()));
+                old_seen += 1;
+                new_seen += 1;
+                last = Some(LastLine::Context);
+            }
             Some(' ') => {
                 if old_no_newline || new_no_newline {
                     return Err(parse_error(
@@ -569,6 +581,8 @@ fn prepare_file(workspace: &Workspace, file: &FilePatch) -> Result<PreparedFile,
     })
 }
 
+const RELOCATE_WINDOW: usize = 50;
+
 fn apply_hunks(
     path: &str,
     content: &str,
@@ -588,6 +602,7 @@ fn apply_hunks(
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut previous_end = 0usize;
+    let mut prev_new_end = 0usize;
 
     for (hunk_index, hunk) in file.hunks.iter().enumerate() {
         let number = hunk_index + 1;
@@ -602,79 +617,44 @@ fn apply_hunks(
         }
         previous_end = index + hunk.old_len;
 
-        let target = index as isize + delta;
-        if target < 0 {
+        let signed_target = index as isize + delta;
+        if signed_target < 0 {
             return Err(ToolError::Message(format!(
                 "patch failed for `{path}`, hunk {number}: the hunk resolves before the start of the file"
             )));
         }
-        let target = target as usize;
-        if target + hunk.old_len > lines.len() {
-            let expected = hunk
-                .lines
-                .iter()
-                .find_map(|line| match line {
-                    HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
-                    HunkLine::Add(_) => None,
-                })
-                .unwrap_or("");
-            return Err(context_failure(
+        let target = signed_target as usize;
+        let resolved = if target >= prev_new_end
+            && target + hunk.old_len <= lines.len()
+            && hunk_matches_at(hunk, &lines[target..target + hunk.old_len])
+        {
+            target
+        } else if let Some(relocated) = relocate_hunk(hunk, &lines, target, prev_new_end) {
+            relocated
+        } else {
+            return Err(first_hunk_mismatch(
                 path,
                 number,
-                index + 1,
-                expected,
-                None,
+                index,
+                target,
+                hunk,
                 &lines,
                 gutter_hint,
             ));
-        }
+        };
 
-        let old_slice: Vec<String> = lines[target..target + hunk.old_len].to_vec();
-        let mut cursor = 0usize;
-        let mut replacement = Vec::new();
         for line in &hunk.lines {
             match line {
-                HunkLine::Context(expected) => {
-                    let actual = &old_slice[cursor];
-                    if !same_content(expected, actual) {
-                        return Err(context_failure(
-                            path,
-                            number,
-                            index + cursor + 1,
-                            expected,
-                            Some((target + cursor + 1, actual)),
-                            &lines,
-                            gutter_hint,
-                        ));
-                    }
-                    replacement.push(actual.clone());
-                    cursor += 1;
-                }
-                HunkLine::Remove(expected) => {
-                    let actual = &old_slice[cursor];
-                    if !same_content(expected, actual) {
-                        return Err(context_failure(
-                            path,
-                            number,
-                            index + cursor + 1,
-                            expected,
-                            Some((target + cursor + 1, actual)),
-                            &lines,
-                            gutter_hint,
-                        ));
-                    }
-                    cursor += 1;
-                    removed += 1;
-                }
-                HunkLine::Add(text) => {
-                    replacement.push(text.clone());
-                    added += 1;
-                }
+                HunkLine::Context(_) => {}
+                HunkLine::Remove(_) => removed += 1,
+                HunkLine::Add(_) => added += 1,
             }
         }
-        debug_assert_eq!(cursor, hunk.old_len);
-        lines.splice(target..target + hunk.old_len, replacement);
-        delta += hunk.new_len as isize - hunk.old_len as isize;
+        let replacement = build_replacement(hunk, &lines[resolved..resolved + hunk.old_len]);
+        lines.splice(resolved..resolved + hunk.old_len, replacement);
+        prev_new_end = resolved + hunk.new_len;
+        delta +=
+            (resolved as isize - target as isize) + (hunk.new_len as isize - hunk.old_len as isize);
         if hunk.new_no_newline {
             ends_with_newline = false;
         } else if hunk.old_no_newline {
@@ -688,6 +668,121 @@ fn apply_hunks(
         output.push_str(newline);
     }
     Ok((output, added, removed))
+}
+
+fn hunk_matches_at(hunk: &Hunk, slice: &[String]) -> bool {
+    let mut cursor = 0usize;
+    for line in &hunk.lines {
+        match line {
+            HunkLine::Context(expected) | HunkLine::Remove(expected) => {
+                if !same_content(expected, &slice[cursor]) {
+                    return false;
+                }
+                cursor += 1;
+            }
+            HunkLine::Add(_) => {}
+        }
+    }
+    debug_assert_eq!(cursor, hunk.old_len);
+    true
+}
+
+/// Searches a bounded window around `target` for a unique exact-content match
+/// so minor line-number drift in `@@ -start` headers applies cleanly without
+/// fuzzy line matching or ambiguous relocation.
+fn relocate_hunk(hunk: &Hunk, lines: &[String], target: usize, min_pos: usize) -> Option<usize> {
+    if hunk.old_len == 0 || lines.len() < hunk.old_len {
+        return None;
+    }
+    let has_nonempty_anchor = hunk.lines.iter().any(|line| match line {
+        HunkLine::Context(text) | HunkLine::Remove(text) => !text.trim().is_empty(),
+        HunkLine::Add(_) => false,
+    });
+    if !has_nonempty_anchor {
+        return None;
+    }
+    let start = min_pos.max(target.saturating_sub(RELOCATE_WINDOW));
+    let max_valid = lines.len().saturating_sub(hunk.old_len);
+    let end = target.saturating_add(RELOCATE_WINDOW).min(max_valid);
+    if start > end {
+        return None;
+    }
+    let mut match_pos = None;
+    for pos in start..=end {
+        if hunk_matches_at(hunk, &lines[pos..pos + hunk.old_len]) {
+            if match_pos.is_some() {
+                return None;
+            }
+            match_pos = Some(pos);
+        }
+    }
+    match_pos
+}
+
+fn build_replacement(hunk: &Hunk, old_slice: &[String]) -> Vec<String> {
+    let mut cursor = 0usize;
+    let mut replacement = Vec::new();
+    for line in &hunk.lines {
+        match line {
+            HunkLine::Context(_) => {
+                replacement.push(old_slice[cursor].clone());
+                cursor += 1;
+            }
+            HunkLine::Remove(_) => {
+                cursor += 1;
+            }
+            HunkLine::Add(text) => {
+                replacement.push(text.clone());
+            }
+        }
+    }
+    debug_assert_eq!(cursor, hunk.old_len);
+    replacement
+}
+
+fn first_hunk_mismatch(
+    path: &str,
+    number: usize,
+    index: usize,
+    target: usize,
+    hunk: &Hunk,
+    lines: &[String],
+    gutter_hint: bool,
+) -> ToolError {
+    if target + hunk.old_len > lines.len() {
+        let expected = hunk
+            .lines
+            .iter()
+            .find_map(|line| match line {
+                HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
+                HunkLine::Add(_) => None,
+            })
+            .unwrap_or("");
+        return context_failure(path, number, index + 1, expected, None, lines, gutter_hint);
+    }
+    let old_slice = &lines[target..target + hunk.old_len];
+    let mut cursor = 0usize;
+    for line in &hunk.lines {
+        match line {
+            HunkLine::Context(expected) | HunkLine::Remove(expected) => {
+                let actual = &old_slice[cursor];
+                if !same_content(expected, actual) {
+                    return context_failure(
+                        path,
+                        number,
+                        index + cursor + 1,
+                        expected,
+                        Some((target + cursor + 1, actual)),
+                        lines,
+                        gutter_hint,
+                    );
+                }
+                cursor += 1;
+            }
+            HunkLine::Add(_) => {}
+        }
+    }
+    context_failure(path, number, index + 1, "", None, lines, gutter_hint)
 }
 
 fn hunk_old_index(hunk: &Hunk) -> usize {
@@ -1040,5 +1135,32 @@ mod tests {
             apply_hunks(&file.new_path, "one\ntwo\n", file, false).unwrap();
         assert_eq!((added, removed), (1, 1));
         assert_eq!(after, "one\nTWO\n");
+    }
+
+    #[test]
+    fn small_offset_hunk_relocates_when_unique_and_accepts_blank_context_line() {
+        let patch = "--- a/a.py\n+++ b/a.py\n@@ -3,5 +3,6 @@\n         else:\n             a = 1\n\n+        # added\n         def next_fn():\n             pass\n";
+        let parsed = parse_patch(patch).unwrap();
+        let file = &parsed.files[0];
+        // Actual block starts on line 2 (1 line earlier than @@ -3).
+        let content = "class C:\n        else:\n            a = 1\n\n        def next_fn():\n            pass\n";
+        let (after, added, removed) = apply_hunks(&file.new_path, content, file, false).unwrap();
+        assert_eq!((added, removed), (1, 0));
+        assert!(
+            after.contains("        # added\n        def next_fn():"),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_offset_hunk_does_not_relocate() {
+        let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n same\n-old\n+NEW\n";
+        let parsed = parse_patch(patch).unwrap();
+        let file = &parsed.files[0];
+        let content = "header\nsame\nold\nmiddle\nsame\nold\n";
+        let error = apply_hunks(&file.new_path, content, file, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected line 1"), "{error}");
     }
 }

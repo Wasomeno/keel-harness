@@ -243,6 +243,12 @@ impl Protocol for OpenAiResponses {
                         .to_owned(),
                 );
             }
+        } else if self.compat.supports_reasoning {
+            // Reasoning-capable models (e.g. Grok 4.5-4.7) reason even when no
+            // explicit effort is requested. With `store: false`, requesting
+            // `reasoning.encrypted_content` lets subsequent turns replay those
+            // blocks unchanged and preserve prompt cache prefixes.
+            body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
         }
 
         if !request.tools.is_empty() {
@@ -688,7 +694,9 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                         slot.kind = SlotKind::Reasoning;
                         let mut out = String::new();
                         if let Some(next_idx) = summary_index {
-                            if slot.reasoning_summary_index.is_some_and(|prev| prev != next_idx)
+                            if slot
+                                .reasoning_summary_index
+                                .is_some_and(|prev| prev != next_idx)
                                 && !slot.text.is_empty()
                                 && !slot.text.ends_with("\n\n")
                             {
@@ -1305,7 +1313,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(streamed, "**Reading task memory**\n\n**Setting task steps**");
+        assert_eq!(
+            streamed,
+            "**Reading task memory**\n\n**Setting task steps**"
+        );
         assert_eq!(
             ended.as_deref(),
             Some("**Reading task memory**\n\n**Setting task steps**")
@@ -1322,5 +1333,45 @@ mod tests {
             }
         }
         assert_eq!(fallback_text.as_deref(), Some("first part\n\nsecond part"));
+    }
+
+    #[test]
+    fn reasoning_capable_model_requests_encrypted_content_even_without_explicit_effort() {
+        let mut compat = Compat::for_protocol(ProtocolId::OpenAiResponses);
+        compat.supports_reasoning = true;
+        let proto = OpenAiResponses::new(compat);
+
+        let encoded = proto
+            .encode(&request_with(vec![Message::user("hi")]))
+            .expect("request encodes");
+        assert_eq!(
+            encoded.body.get("include"),
+            Some(&json!(["reasoning.encrypted_content"]))
+        );
+        assert!(encoded.body.get("reasoning").is_none());
+
+        // Explicit `ReasoningEffort::None` opts out of encrypted reasoning.
+        let encoded_none = proto
+            .encode(
+                &request_with(vec![Message::user("hi")])
+                    .reasoning(keel_llm_types::ReasoningEffort::None),
+            )
+            .expect("request encodes");
+        assert!(encoded_none.body.get("include").is_none());
+        assert_eq!(
+            encoded_none.body.get("reasoning"),
+            Some(&json!({"effort": "none"}))
+        );
+    }
+
+    #[test]
+    fn explicit_prompt_cache_key_overrides_derived_hash() {
+        let encoded = responses()
+            .encode(&request_with(vec![Message::user("hi")]).prompt_cache_key("keel-grok-chat-42"))
+            .expect("request encodes");
+        assert_eq!(
+            encoded.body.get("prompt_cache_key"),
+            Some(&json!("keel-grok-chat-42"))
+        );
     }
 }

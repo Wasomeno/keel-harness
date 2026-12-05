@@ -188,3 +188,40 @@ async fn a_bug_fix_that_runs_the_test_passes_and_records_both_runs() {
         first_test_result.0
     );
 }
+
+#[tokio::test]
+async fn end_turn_on_max_turns_does_not_inject_verify_prompt_or_report_max_turns() {
+    let directory = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![answer_turn("Finished within turn budget.")]).await;
+
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = keel_core::Session::new(route(provider.url().to_owned()), client);
+    let mut harness = Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(directory.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_max_turns(1)
+    .with_test_loop();
+
+    let mut verify_events = 0;
+    let outcome = harness
+        .run("answer directly", |event| {
+            if matches!(event, RunEvent::VerifyRequested { .. }) {
+                verify_events += 1;
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(verify_events, 0);
+    assert!(
+        !harness
+            .session()
+            .history()
+            .iter()
+            .any(|message| message.text().starts_with(VERIFY_PROMPT_PREFIX))
+    );
+}

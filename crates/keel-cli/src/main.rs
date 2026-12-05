@@ -9,11 +9,11 @@ use indicator::{Indicator, Phase};
 use keel_core::{
     AGENT_TOOL_NAME, AgentTool, BudgetConfig, Harness, HookConfig, ProjectInstructions, RunEvent,
     RunStop, Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentEvent, ToolMode,
-    build_route,
+    build_openai_codex_route, build_route,
 };
 use keel_llm_catalog::{Catalog, ModelSpec, Provider};
 use keel_llm_route::{
-    Client, CredentialStore, DeviceCodePrompt, OAuthError, OAuthProviderConfig, RetryPolicy,
+    Client, CredentialStore, DeviceCodePrompt, OAuthError, OAuthProviderConfig, RetryPolicy, Route,
     StoreResolver, default_http_client, login_device, login_pkce_or_paste,
 };
 use keel_llm_types::{
@@ -453,7 +453,8 @@ async fn auth_login(args: &[String]) -> Result<(), String> {
     let store = CredentialStore::discover().map_err(|error| error.to_string())?;
     let http = default_http_client().map_err(|error| error.to_string())?;
 
-    let use_device = device || config.authorize_url.is_empty() || (!no_browser && is_headless_unix());
+    let use_device =
+        device || config.authorize_url.is_empty() || (!no_browser && is_headless_unix());
     if !device && !config.authorize_url.is_empty() && use_device {
         eprintln!(
             "keel: headless environment detected; using device authorization flow (pass --no-browser to force local callback)"
@@ -733,6 +734,7 @@ fn read_secret(key: &str) -> Result<String, String> {
 fn show_route(args: &[String]) -> Result<(), String> {
     let mut target: Option<String> = None;
     let mut workspace_path = PathBuf::from(".");
+    let mut openai_oauth: Option<bool> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -740,6 +742,8 @@ fn show_route(args: &[String]) -> Result<(), String> {
                 index += 1;
                 workspace_path = PathBuf::from(args.get(index).ok_or("--workspace needs a value")?);
             }
+            "--openai-oauth" => openai_oauth = Some(true),
+            "--no-openai-oauth" => openai_oauth = Some(false),
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag `{other}`"));
             }
@@ -751,10 +755,12 @@ fn show_route(args: &[String]) -> Result<(), String> {
         }
         index += 1;
     }
-    let target = target.ok_or("usage: keel route <provider>/<model> [--workspace DIR]")?;
+    let target =
+        target.ok_or("usage: keel route <provider>/<model> [--workspace DIR] [--openai-oauth]")?;
     let catalog = load_catalog();
     let (provider, model) = resolve(&catalog, &target)?;
-    let route = build_route(provider, model).map_err(|error| error.to_string())?;
+    let store = CredentialStore::discover().ok();
+    let route = resolve_cli_route(provider, model, store.as_ref(), openai_oauth)?;
     let compat = route.protocol.compat();
 
     println!("provider   {}", route.provider);
@@ -838,6 +844,7 @@ struct ChatArgs {
     test_loop: bool,
     budget_discipline: bool,
     expect_tests: bool,
+    openai_oauth: Option<bool>,
 }
 
 impl Default for ChatArgs {
@@ -868,6 +875,7 @@ impl Default for ChatArgs {
             test_loop: false,
             budget_discipline: false,
             expect_tests: false,
+            openai_oauth: None,
         }
     }
 }
@@ -1038,6 +1046,8 @@ async fn chat(args: &[String]) -> Result<(), String> {
             "--test-loop" => chat.test_loop = true,
             "--budget-discipline" => chat.budget_discipline = true,
             "--expect-tests" => chat.expect_tests = true,
+            "--openai-oauth" => chat.openai_oauth = Some(true),
+            "--no-openai-oauth" => chat.openai_oauth = Some(false),
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag `{other}`"));
             }
@@ -1151,13 +1161,17 @@ async fn chat(args: &[String]) -> Result<(), String> {
     }
 
     let (provider, model) = resolve(&catalog, &target)?;
-    let route = build_route(provider, model).map_err(|error| error.to_string())?;
-    let client = match CredentialStore::discover() {
-        Ok(store) => Client::with_resolver(Arc::new(StoreResolver::new(store))),
+    let store = match CredentialStore::discover() {
+        Ok(store) => Some(store),
         Err(error) => {
             eprintln!("keel: warning: {error}; using environment variables only");
-            Client::new()
+            None
         }
+    };
+    let route = resolve_cli_route(provider, model, store.as_ref(), chat.openai_oauth)?;
+    let client = match store {
+        Some(store) => Client::with_resolver(Arc::new(StoreResolver::new(store))),
+        None => Client::new(),
     }
     .map_err(|error| error.to_string())?;
 
@@ -1991,7 +2005,7 @@ async fn run_turn(
             "stdout",
             indicator.stdout_line(format_args!(
                 "[budget] mutations={} workspace_changes={} test_runs={} test_improvements={} \
-                 new_information={} idle_turns={} repeated_calls={} soft_budget_prompts={} phase={} exploring_turns={} \
+                 new_information={} idle_turns={} repeated_calls={} soft_budget_prompts={} verify_prompts={} phase={} exploring_turns={} \
                  implementing_turns={}",
                 progress.run.mutations,
                 progress.run.workspace_changes,
@@ -2000,7 +2014,8 @@ async fn run_turn(
                 progress.run.new_information,
                 progress.idle_turns,
                 progress.repeated_calls,
-                progress.nudges(),
+                progress.soft_budget_prompts,
+                progress.verify_prompts,
                 progress.phase.as_str(),
                 progress.exploring.turns,
                 progress.implementing.turns
@@ -2158,14 +2173,14 @@ usage:
   keel providers
   keel models [provider]
   keel tools [--mcp] [--jobs] [--web] [--plan] [--subagents] [--workspace DIR]
-  keel route <provider>/<model> [--workspace DIR]
+  keel route <provider>/<model> [--workspace DIR] [--openai-oauth]
   keel chat <provider>/<model> [--resume last|ID]
                                   [--prompt TEXT] [--system APPEND]
                                   [--workspace DIR] [--mcp] [--hooks] [--jobs] [--web] [--subagents] [--max-subagent-depth N] [--sandbox | --no-sandbox] [--plan]
                                   [--cache auto|none] [--no-instructions]
                                   [--max-turns N] [--max-attempts N]
                                   [--require-changes] [--test-loop] [--tool-mode code|direct]
-                                  [--budget-discipline] [--expect-tests]
+                                  [--budget-discipline] [--expect-tests] [--openai-oauth]
                                   [--max-tokens N] [--temperature F] [--yes]
   keel sessions [--project DIR] [ID]
   keel auth set <key>
@@ -2341,4 +2356,138 @@ runtime overlay that can add or override providers and models without a rebuild.
 Regenerate the snapshot with `cargo run -p keel-catalog-gen`.",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn resolve_cli_route(
+    provider: &Provider,
+    model: &ModelSpec,
+    store: Option<&CredentialStore>,
+    explicit_openai_oauth: Option<bool>,
+) -> Result<Route, String> {
+    resolve_cli_route_with_env(provider, model, store, explicit_openai_oauth, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+fn resolve_cli_route_with_env<F>(
+    provider: &Provider,
+    model: &ModelSpec,
+    store: Option<&CredentialStore>,
+    explicit_openai_oauth: Option<bool>,
+    env_lookup: F,
+) -> Result<Route, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env_flag = match env_lookup("KEEL_OPENAI_OAUTH") {
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "" => None,
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            other => {
+                return Err(format!("KEEL_OPENAI_OAUTH must be 0 or 1, got `{other}`"));
+            }
+        },
+        None => None,
+    };
+    let use_openai_oauth = match explicit_openai_oauth.or(env_flag) {
+        Some(true) => {
+            if provider.id != "openai" {
+                return Err("--openai-oauth requires an `openai/<model>` target".to_owned());
+            }
+            true
+        }
+        Some(false) => false,
+        None => {
+            let env_non_empty = |key: &str| {
+                env_lookup(key)
+                    .map(|value| !value.trim().is_empty())
+                    .unwrap_or(false)
+            };
+            provider.id == "openai"
+                && model.protocol == ProtocolId::OpenAiResponses
+                && !env_non_empty("OPENAI_API_KEY")
+                && !env_non_empty("KEEL_OPENAI_BASE_URL")
+                && store.is_some_and(|s| matches!(s.get_oauth("openai"), Ok(Some(_))))
+        }
+    };
+
+    if use_openai_oauth {
+        build_openai_codex_route(provider, model).map_err(|error| error.to_string())
+    } else {
+        build_route(provider, model).map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keel_llm_route::{Auth, OAuthTokenSet, OPENAI_CODEX_RESPONSES_URL};
+
+    fn luna_catalog() -> Catalog {
+        Catalog::builtin()
+            .with_overlay(include_str!(
+                "../../keel-evals/tests/fixtures/lookup-luna.toml"
+            ))
+            .expect("luna overlay loads")
+    }
+
+    fn oauth_store() -> (tempfile::TempDir, CredentialStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        store
+            .set_oauth(
+                "openai",
+                &OAuthTokenSet {
+                    access_token: "oauth-access-token".to_owned(),
+                    refresh_token: Some("oauth-refresh-token".to_owned()),
+                    expires_at: Some(9_999_999_999),
+                    token_type: "Bearer".to_owned(),
+                    client_id: None,
+                    token_url: None,
+                },
+            )
+            .unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn resolve_cli_route_auto_selects_openai_oauth_for_luna_when_no_api_key() {
+        let catalog = luna_catalog();
+        let (_dir, store) = oauth_store();
+        let (provider, luna) = catalog.find("openai", "gpt-6-luna").unwrap();
+
+        let route =
+            resolve_cli_route_with_env(provider, luna, Some(&store), None, |_| None).unwrap();
+        assert_eq!(route.endpoint, OPENAI_CODEX_RESPONSES_URL);
+        assert!(matches!(route.auth, Auth::OpenAiCodexBearer { .. }));
+
+        // Explicit OPENAI_API_KEY or base URL keeps standard API route.
+        let api_route = resolve_cli_route_with_env(provider, luna, Some(&store), None, |key| {
+            (key == "OPENAI_API_KEY").then(|| "sk-test".to_owned())
+        })
+        .unwrap();
+        assert!(api_route.endpoint.contains("api.openai.com"));
+        assert!(matches!(api_route.auth, Auth::Bearer { .. }));
+
+        // Explicit --no-openai-oauth disables OAuth auto-selection.
+        let forced_api =
+            resolve_cli_route_with_env(provider, luna, Some(&store), Some(false), |_| None)
+                .unwrap();
+        assert!(forced_api.endpoint.contains("api.openai.com"));
+    }
+
+    #[test]
+    fn resolve_cli_route_rejects_openai_oauth_for_non_openai_or_chat_models() {
+        let catalog = luna_catalog();
+        let (anthropic, claude) = catalog.find("anthropic", "claude-sonnet-4-5").unwrap();
+        let err =
+            resolve_cli_route_with_env(anthropic, claude, None, Some(true), |_| None).unwrap_err();
+        assert!(err.contains("--openai-oauth requires"), "{err}");
+
+        let (openai, gpt41) = catalog.find("openai", "gpt-4.1").unwrap();
+        let err =
+            resolve_cli_route_with_env(openai, gpt41, None, Some(true), |_| None).unwrap_err();
+        assert!(err.contains("OpenAI subscription OAuth"), "{err}");
+    }
 }

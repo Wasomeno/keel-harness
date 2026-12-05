@@ -254,7 +254,7 @@ const MODELS: &[ExpectedModel] = &[
         tools: true,
         images: true,
         reasoning: true,
-        cache: false,
+        cache: true,
         deprecated: false,
     },
     ExpectedModel {
@@ -267,7 +267,7 @@ const MODELS: &[ExpectedModel] = &[
         tools: true,
         images: true,
         reasoning: false,
-        cache: false,
+        cache: true,
         deprecated: false,
     },
     ExpectedModel {

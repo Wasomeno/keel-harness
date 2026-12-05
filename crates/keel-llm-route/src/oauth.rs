@@ -341,7 +341,7 @@ where
 
     on_authorize_url(authorize_url.as_str());
 
-    let code = tokio::time::timeout(timeout, async {
+    let (code, callback) = tokio::time::timeout(timeout, async {
         let mut callback_fut = std::pin::pin!(accept_callback_either(
             &listener,
             ipv6_listener.as_ref(),
@@ -356,7 +356,7 @@ where
                 pasted = &mut paste_fut, if !paste_done => {
                     paste_done = true;
                     if let Some(raw) = pasted {
-                        return parse_pasted_authorization_input(&raw, &state);
+                        return parse_pasted_authorization_input(&raw, &state).map(|code| (code, None));
                     }
                 }
             }
@@ -365,7 +365,23 @@ where
     .await
     .map_err(|_| OAuthError::Timeout)??;
 
-    exchange_authorization_code(http, config, &code, &redirect_uri, &code_verifier).await
+    let result =
+        exchange_authorization_code(http, config, &code, &redirect_uri, &code_verifier).await;
+    if let Some(mut stream) = callback {
+        let (status, page) = if result.is_ok() {
+            ("200 OK", oauth_success_page(&authorize_url))
+        } else {
+            (
+                "502 Bad Gateway",
+                html_page(
+                    "Sign-in could not finish",
+                    "Keel could not complete the sign-in. Close this tab and try again in Keel.",
+                ),
+            )
+        };
+        let _ = write_http_response(&mut stream, status, "text/html; charset=utf-8", &page).await;
+    }
+    result
 }
 
 /// Extracts `chatgpt_account_id` from an OpenAI ChatGPT / Codex OAuth JWT access token.
@@ -650,7 +666,7 @@ async fn accept_callback_either(
     v6: Option<&TcpListener>,
     expected_path: &str,
     expected_state: &str,
-) -> Result<String, OAuthError> {
+) -> Result<(String, Option<tokio::net::TcpStream>), OAuthError> {
     if let Some(v6) = v6 {
         tokio::select! {
             res = accept_callback(v4, expected_path, expected_state) => res,
@@ -665,7 +681,7 @@ async fn accept_callback(
     listener: &TcpListener,
     expected_path: &str,
     expected_state: &str,
-) -> Result<String, OAuthError> {
+) -> Result<(String, Option<tokio::net::TcpStream>), OAuthError> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let request =
@@ -770,17 +786,7 @@ async fn accept_callback(
             return Err(OAuthError::MissingCode);
         };
 
-        let _ = write_http_response(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            &html_page(
-                "Authentication complete",
-                "Grok authorization succeeded. You may close this tab and return to keel.",
-            ),
-        )
-        .await;
-        return Ok(auth_code);
+        return Ok((auth_code, Some(stream)));
     }
 }
 
@@ -836,6 +842,30 @@ fn html_page(title: &str, message: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title} — keel</title><style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:5rem auto;padding:0 1.5rem;line-height:1.5;color:#111}}h1{{font-size:1.3rem}}</style></head><body><h1>{title}</h1><p>{message}</p></body></html>"
     )
+}
+
+fn oauth_success_page(authorize_url: &Url) -> String {
+    // Only use known provider labels; never reflect callback query data or a custom host.
+    let (id, name, heading, mark) = match authorize_url.host_str() {
+        Some("auth.x.ai") => (
+            "grok",
+            "Grok",
+            "Grok is connected",
+            include_str!("oauth_assets/logo-grok.svg"),
+        ),
+        Some("auth.openai.com") => (
+            "openai",
+            "OpenAI",
+            "OpenAI is connected",
+            include_str!("oauth_assets/logo-openai.svg"),
+        ),
+        _ => ("generic", "Account", "You’re connected", "A"),
+    };
+    include_str!("oauth_success.html")
+        .replace("{{provider_id}}", id)
+        .replace("{{provider_name}}", name)
+        .replace("{{heading}}", heading)
+        .replace("{{provider_mark}}", mark.trim())
 }
 
 async fn exchange_authorization_code(
@@ -1098,7 +1128,7 @@ mod tests {
         .await;
 
         let config = OAuthProviderConfig {
-            authorize_url: format!("{server_url}/oauth2/authorize"),
+            authorize_url: OPENAI_AUTHORIZE_URL.to_owned(),
             token_url: format!("{server_url}/oauth2/token"),
             device_authorize_url: None,
             client_id: "test-client".to_owned(),
@@ -1160,13 +1190,11 @@ mod tests {
             .append_pair("state", state);
         let cb_resp = client.get(callback).send().await.expect("callback");
         assert_eq!(cb_resp.status(), 200);
-        assert!(
-            cb_resp
-                .text()
-                .await
-                .expect("body")
-                .contains("Authentication complete")
-        );
+        let body = cb_resp.text().await.expect("body");
+        assert!(body.contains("<h1>OpenAI is connected</h1>"));
+        assert!(body.contains("Authentication complete"));
+        assert!(!body.contains("auth-code-xyz"));
+        assert!(!body.contains("oauth-acc-1"));
 
         let tokens = login_task.await.expect("join").expect("tokens");
         assert_eq!(tokens.access_token, "oauth-acc-1");
@@ -1184,6 +1212,65 @@ mod tests {
             .collect();
         let verifier = form.get("code_verifier").expect("code_verifier");
         assert_eq!(pkce_challenge_s256(verifier), *challenge);
+    }
+
+    #[test]
+    fn success_page_uses_known_provider_labels_only() {
+        for (url, provider, heading) in [
+            (GROK_AUTHORIZE_URL, "grok", "Grok is connected"),
+            (OPENAI_AUTHORIZE_URL, "openai", "OpenAI is connected"),
+            (
+                "https://auth.x.ai.example.test/authorize",
+                "generic",
+                "You’re connected",
+            ),
+        ] {
+            let body = oauth_success_page(&Url::parse(url).unwrap());
+            assert!(body.contains(&format!("data-provider=\"{provider}\"")));
+            assert!(body.contains(&format!("<h1>{heading}</h1>")));
+        }
+    }
+
+    #[tokio::test]
+    async fn pkce_callback_does_not_show_success_when_token_exchange_fails() {
+        let (server_url, _requests) = spawn_mock_oauth_server(vec![(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"upstream detail"}"#.to_owned(),
+        )])
+        .await;
+        let config = OAuthProviderConfig {
+            token_url: format!("{server_url}/oauth2/token"),
+            callback_port: None,
+            ..OAuthProviderConfig::grok()
+        };
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+        let login_task = tokio::spawn(async move {
+            let http = default_http_client().expect("http");
+            login_pkce(&http, &config, Duration::from_secs(5), |url| {
+                let _ = url_tx.send(Url::parse(url).unwrap());
+            })
+            .await
+        });
+        let authorize = url_rx.await.expect("authorize URL");
+        let params: std::collections::HashMap<_, _> =
+            authorize.query_pairs().into_owned().collect();
+        let mut callback = Url::parse(&params["redirect_uri"]).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "test-code")
+            .append_pair("state", &params["state"]);
+        let response = default_http_client()
+            .unwrap()
+            .get(callback)
+            .send()
+            .await
+            .expect("callback response");
+        assert_eq!(response.status(), 502);
+        let body = response.text().await.expect("body");
+        assert!(body.contains("Sign-in could not finish"));
+        assert!(!body.contains("Authentication complete"));
+        assert!(!body.contains("upstream detail"));
+        login_task.await.expect("join").expect_err("token error");
     }
 
     #[tokio::test]

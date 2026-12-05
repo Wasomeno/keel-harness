@@ -283,13 +283,13 @@ impl SubagentCatalog {
             return None;
         }
         let mut out = String::from(
-            "Subagents are available via the `agent` tool. Each subagent runs in its own isolated \
-             context window and returns a concise summary. Use subagents for parallel codebase \
-             exploration, independent research, or well-scoped subtasks where intermediate search \
-             or test output would bloat this context. Do not spawn a subagent for a single known \
-             file read or trivial edit. You can invoke multiple `agent` calls in one turn to run \
-             them concurrently, pass `isolation: \"worktree\"` for parallel write workers in a git \
-             repository, or pass `resume` with a returned `subagent_id` for follow-ups.\n",
+            "Subagents are available via the `agent` tool. Delegate independent work that can run \
+             in parallel, or a specific unresolved question that benefits from a separate context. \
+             Work directly when you can answer with less work yourself. Use returned evidence before \
+             delegating again. Resume only for a named gap that could change the answer and is not \
+             cheaper to resolve directly. Set `max_turns` to fit that gap. Invoke independent \
+             `agent` calls in one turn to run them concurrently. Use `isolation: \"worktree\"` \
+             for parallel write workers in a git repository.\n",
         );
         if plan_mode {
             out.push_str(

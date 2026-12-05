@@ -4,6 +4,7 @@
 //! catalog or the session loop.
 
 pub mod auth;
+mod cache_probe;
 pub mod client;
 pub mod credentials;
 pub mod oauth;
@@ -12,6 +13,7 @@ pub mod route;
 pub mod sse;
 
 pub use auth::{Auth, CredentialRef, EnvResolver, ResolvedAuth, SecretResolver};
+pub use cache_probe::{CacheProbe, CacheReport};
 pub use client::{
     Client, DEFAULT_STREAM_IDLE_TIMEOUT, EventStream, MAX_STREAM_IDLE_TIMEOUT,
     STREAM_IDLE_TIMEOUT_ENV,
