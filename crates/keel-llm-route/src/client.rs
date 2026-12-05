@@ -184,7 +184,10 @@ impl Client {
 
         let mut warnings = encoded.warnings;
         warnings.extend(encoded.cache_warnings.iter().map(ToString::to_string));
-        let cache_sample = if route.protocol_id() == ProtocolId::OpenAiResponses {
+        let cache_sample = if matches!(
+            route.protocol_id(),
+            ProtocolId::OpenAiResponses | ProtocolId::OpenAiChat
+        ) {
             self.cache_probe.as_ref().and_then(|probe| {
                 probe.start(
                     &encoded.body,

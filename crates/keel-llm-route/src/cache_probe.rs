@@ -48,7 +48,12 @@ impl CacheProbe {
         endpoint: &str,
         main_request: bool,
     ) -> Option<CacheSample> {
-        let input = body.get("input")?.as_array()?;
+        // Support both OpenAI Responses (`input` + `instructions`) and
+        // OpenAI Chat Completions (`messages`).
+        let (items, is_chat) = match body.get("input").and_then(Value::as_array) {
+            Some(input) => (input, false),
+            None => (body.get("messages").and_then(Value::as_array)?, true),
+        };
         let mut report = CacheReport {
             usage: Usage::default(),
             previous_age: None,
@@ -63,7 +68,7 @@ impl CacheProbe {
             let old_count = previous.as_ref().map_or(0, |old| old.input_count);
             let mut input_hasher = DefaultHasher::new();
             let mut prefix_hash = input_hasher.finish();
-            for (index, item) in input.iter().enumerate() {
+            for (index, item) in items.iter().enumerate() {
                 hash_json(item, &mut input_hasher);
                 if index + 1 == old_count {
                     prefix_hash = input_hasher.finish();
@@ -72,17 +77,30 @@ impl CacheProbe {
             let mut settings = DefaultHasher::new();
             endpoint.hash(&mut settings);
             for (key, value) in body.as_object()? {
-                if !matches!(key.as_str(), "instructions" | "tools" | "input") {
+                if !matches!(key.as_str(), "instructions" | "tools" | "input" | "messages") {
                     key.hash(&mut settings);
                     hash_json(value, &mut settings);
                 }
             }
+            let instructions_fp = if is_chat {
+                let mut sys_hasher = DefaultHasher::new();
+                for item in items {
+                    if item.get("role").and_then(Value::as_str) == Some("system") {
+                        hash_json(item, &mut sys_hasher);
+                    } else {
+                        break;
+                    }
+                }
+                sys_hasher.finish()
+            } else {
+                fingerprint(body.get("instructions"))
+            };
             let next = Snapshot {
                 at: Instant::now(),
-                instructions: fingerprint(body.get("instructions")),
+                instructions: instructions_fp,
                 tools: fingerprint(body.get("tools")),
                 settings: settings.finish(),
-                input_count: input.len(),
+                input_count: items.len(),
                 input_hash: input_hasher.finish(),
             };
             if let Some(old) = previous.as_ref() {
@@ -91,7 +109,7 @@ impl CacheProbe {
                 report.tools_changed = old.tools != next.tools;
                 report.settings_changed = old.settings != next.settings;
                 report.previous_input_is_prefix =
-                    old_count <= input.len() && old.input_hash == prefix_hash;
+                    old_count <= items.len() && old.input_hash == prefix_hash;
             }
             *previous = Some(next);
         }

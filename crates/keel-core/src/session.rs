@@ -21,9 +21,9 @@ use keel_llm_types::{
 use crate::assemble::Assembler;
 use crate::code_mode::ScriptToolRecord;
 use crate::compact::{
-    COMPACTION_PROMPT, CompactionReason, CompactionStats, SUMMARY_MIN_OUTPUT_TOKENS,
-    compacted_view_with_budget, is_verbatim_user_message, summary_message, summary_output_budget,
-    user_message_budget, view_tokens,
+    COMPACTION_PROMPT, CompactionReason, CompactionStats, SUMMARY_MAX_OUTPUT_TOKENS,
+    SUMMARY_MIN_OUTPUT_TOKENS, compacted_view_with_budget, is_verbatim_user_message,
+    summary_message, summary_output_budget, user_message_budget, view_tokens,
 };
 use crate::instructions::ProjectInstructions;
 use crate::prompt::{DEFAULT_SYSTEM_PROMPT, default_working_rules, effective_system_prompt};
@@ -669,8 +669,8 @@ impl Session {
         reason: CompactionReason,
         pending: Option<&Message>,
     ) -> Result<CompactionStats, LlmError> {
-        let window = self.route.context_window;
-        if window == 0 {
+        let mut window = self.route.context_window;
+        if window == 0 && reason != CompactionReason::Overflow {
             return Err(LlmError::new(
                 ErrorKind::InvalidRequest,
                 "cannot compact: the route has no catalog context window",
@@ -715,6 +715,16 @@ impl Session {
 
         let input_estimate =
             estimate_request_input_tokens(self.system.as_deref(), &summary_messages, &[]);
+        // For custom endpoints with unknown `context_window == 0`, an overflow
+        // still tells us we need to shrink history: synthesize a working window
+        // large enough for the summary request so recovery can succeed.
+        if window == 0 {
+            let synthetic = input_estimate
+                .saturating_add(u64::from(SUMMARY_MAX_OUTPUT_TOKENS))
+                .max(16_384)
+                .min(u64::from(u32::MAX));
+            window = synthetic as u32;
+        }
         let Some(summary_output_tokens) = summary_output_budget(window, input_estimate) else {
             return Err(LlmError::new(
                 ErrorKind::InvalidRequest,
