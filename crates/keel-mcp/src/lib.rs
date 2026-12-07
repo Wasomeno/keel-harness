@@ -20,6 +20,6 @@ pub mod tool;
 pub use client::{CallResult, McpClient, McpError, RemoteTool};
 pub use config::{
     CONFIG_PATH, ConfigError, MAX_STARTUP_TIMEOUT, MAX_STARTUP_TIMEOUT_MS, McpConfig, ServerConfig,
-    ServerSetup, config_path, qualified_name,
+    ServerSetup, check_server, config_path, qualified_name,
 };
 pub use tool::McpTool;

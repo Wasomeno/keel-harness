@@ -531,6 +531,57 @@ fn validate_server(
     }
 }
 
+/// Checks a programmatically built server the way [`McpConfig::connect`]
+/// and the transports will: a valid name, exactly one transport, a sendable
+/// URL, header names that are HTTP tokens and not reserved, header values a
+/// request can carry, and env names a process can take. Values are never
+/// echoed. Header values are taken literally: `${VAR}` expansion is a
+/// `.keel/mcp.toml` feature only.
+pub fn check_server(name: &str, server: &ServerConfig) -> Result<(), String> {
+    if !is_valid_server_name(name) {
+        return Err(format!(
+            "server name `{name}` is invalid; use 1-32 letters, digits, `_` or `-`, starting with a letter or digit"
+        ));
+    }
+    match server.transport_kind()? {
+        TransportKind::Stdio => {
+            if !server.headers.is_empty() {
+                return Err("headers apply only to URL servers".to_owned());
+            }
+            for name in server.env.iter().chain(server.env_vars.keys()) {
+                if name.is_empty() || name.contains(['=', '\0']) {
+                    return Err(format!("env name `{name}` is not a valid variable name"));
+                }
+            }
+            if server.env_vars.values().any(|value| value.contains('\0')) {
+                return Err("an env value contains a NUL byte".to_owned());
+            }
+        }
+        TransportKind::Http => {
+            validate_url(server.url.as_deref().unwrap_or_default())?;
+            if !server.args.is_empty() || !server.env.is_empty() || !server.env_vars.is_empty() {
+                return Err("args and env apply only to command servers".to_owned());
+            }
+            for (header, value) in &server.headers {
+                if !is_token(header) {
+                    return Err(format!("header name `{header}` is not a valid HTTP token"));
+                }
+                if is_reserved_header(header) {
+                    return Err(format!(
+                        "header `{header}` is reserved by the transport and cannot be configured"
+                    ));
+                }
+                if !is_sendable_header_value(value) {
+                    return Err(format!(
+                        "header `{header}` contains a character that HTTP header values cannot carry"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn config_path(workspace: &Path) -> PathBuf {
     workspace.join(CONFIG_PATH)
 }
@@ -618,6 +669,57 @@ parallel_safe = true
         assert!(server.enabled);
         assert!(server.parallel_safe);
         assert_eq!(server.startup_timeout_ms, 10_000);
+    }
+
+    fn programmatic(command: &str, url: Option<&str>) -> ServerConfig {
+        ServerConfig {
+            command: command.to_owned(),
+            args: Vec::new(),
+            enabled: true,
+            env: Vec::new(),
+            parallel_safe: false,
+            startup_timeout_ms: 10_000,
+            url: url.map(str::to_owned),
+            headers: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn check_server_accepts_one_valid_transport() {
+        let mut stdio = programmatic("npx", None);
+        stdio.args = vec!["-y".into(), "server".into()];
+        stdio.env_vars.insert("TOKEN".into(), "secret".into());
+        assert_eq!(check_server("github", &stdio), Ok(()));
+        let mut http = programmatic("", Some("https://example.test/mcp"));
+        http.headers
+            .insert("Authorization".into(), "Bearer secret".into());
+        assert_eq!(check_server("remote", &http), Ok(()));
+    }
+
+    #[test]
+    fn check_server_rejects_bad_names_transports_and_headers_without_values() {
+        let stdio = programmatic("npx", None);
+        assert!(check_server("bad name", &stdio).is_err());
+        assert!(check_server("", &stdio).is_err());
+        assert!(check_server("x", &programmatic("", None)).is_err());
+        assert!(check_server("x", &programmatic("npx", Some("https://a.test"))).is_err());
+        assert!(check_server("x", &programmatic("", Some("ftp://a.test"))).is_err());
+
+        let mut env = programmatic("npx", None);
+        env.env_vars.insert("A=B".into(), "v".into());
+        assert!(check_server("x", &env).is_err());
+
+        for (header, value) in [
+            ("Bad Header", "v"),
+            ("Content-Type", "v"),
+            ("X-Token", "line\r\nInjected: secret-value"),
+        ] {
+            let mut http = programmatic("", Some("https://a.test/mcp"));
+            http.headers.insert(header.into(), value.into());
+            let error = check_server("x", &http).unwrap_err();
+            assert!(!error.contains("secret-value"), "{error}");
+        }
     }
 
     #[test]
