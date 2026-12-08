@@ -185,6 +185,14 @@ impl Default for SubagentCatalog {
 }
 
 impl SubagentCatalog {
+    /// An empty catalog with no built-in or file-discovered subagents.
+    pub fn empty() -> Self {
+        Self {
+            definitions: Arc::from([]),
+            warnings: Arc::from([]),
+        }
+    }
+
     /// Only the four built-in subagent profiles (`explore`, `plan`, `worker`, `general`).
     pub fn builtins() -> Self {
         let mut map = BTreeMap::new();
