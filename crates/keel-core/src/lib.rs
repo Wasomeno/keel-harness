@@ -51,8 +51,9 @@ pub use store::{
 };
 pub use subagent::{
     AGENT_TOOL_NAME, AgentTool, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_DEPTH,
-    DEFAULT_SUBAGENT_TIMEOUT, MAX_SUBAGENT_DEPTH, SubagentCatalog, SubagentConfig,
-    SubagentDefinition, SubagentEvent, SubagentSource, WorkspaceIsolation,
+    DEFAULT_SUBAGENT_TIMEOUT, FRESH_AGENT_NAME, MAX_RESULT_CHARS, MAX_SPAWN_TASKS,
+    MAX_SUBAGENT_DEPTH, SPAWN_TOOL_NAME, SpawnTask, SubagentCatalog, SubagentConfig,
+    SubagentDefinition, SubagentEvent, SubagentSource, SubagentStopper, WorkspaceIsolation,
 };
 pub use test_loop::{
     TestOutcome, TestRun, TestStatus, VERIFY_PROMPT_PREFIX, is_test_command, parse_test_output,

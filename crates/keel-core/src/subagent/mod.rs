@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub(crate) mod sources;
+pub mod spawn;
 pub mod tool;
 pub mod worktree;
 
@@ -36,6 +37,9 @@ use crate::subagent::worktree::{
 use crate::working_memory::WorkingMemory;
 
 pub use catalog::{SubagentCatalog, SubagentDefinition, SubagentSource, WorkspaceIsolation};
+pub use spawn::{
+    FRESH_AGENT_NAME, MAX_RESULT_CHARS, MAX_SPAWN_TASKS, SPAWN_TOOL_NAME, SpawnTask, SpawnTool,
+};
 pub use tool::{AGENT_TOOL_NAME, AgentTool};
 
 tokio::task_local! {
@@ -82,6 +86,9 @@ pub struct SubagentConfig {
     /// Tool names stripped from every child subagent regardless of profile allowlist
     /// (for example `bot_note` and `bot_forget` on bot harnesses).
     pub excluded_tools: Vec<String>,
+    /// Expose `spawn_subagents` (fresh, persona-less subagents for parallel
+    /// work). Default `false`.
+    pub fresh: bool,
 }
 
 impl Default for SubagentConfig {
@@ -97,6 +104,7 @@ impl Default for SubagentConfig {
             worktree_dir: None,
             allow_worktree: true,
             excluded_tools: Vec::new(),
+            fresh: false,
         }
     }
 }
@@ -141,6 +149,13 @@ impl SubagentConfig {
 
     pub fn with_allow_worktree(mut self, allow: bool) -> Self {
         self.allow_worktree = allow;
+        self
+    }
+
+    /// Expose `spawn_subagents` alongside (or, with an empty catalog,
+    /// instead of) the catalog's `agent` tool.
+    pub fn with_fresh(mut self, fresh: bool) -> Self {
+        self.fresh = fresh;
         self
     }
 
@@ -267,6 +282,57 @@ struct TreeShared {
     sessions: Mutex<BTreeMap<String, StoredSubagent>>,
     next_seq: AtomicU64,
     active_worktrees: Mutex<BTreeMap<String, WorktreeHandle>>,
+    /// Running subagents' cancellation tokens, so one can be stopped alone.
+    cancels: Mutex<BTreeMap<String, tokio_util::sync::CancellationToken>>,
+}
+
+/// Stops one running subagent by id, leaving its siblings and the parent
+/// running. Stopping the parent run still stops every subagent (their tokens
+/// are children of the run's).
+#[derive(Clone, Debug)]
+pub struct SubagentStopper {
+    shared: Arc<TreeShared>,
+}
+
+impl SubagentStopper {
+    /// `true` when `id` was running and is now cancelled.
+    pub fn stop(&self, id: &str) -> bool {
+        let token = self
+            .shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .cloned();
+        token.map(|t| t.cancel()).is_some()
+    }
+
+    /// Ids of the subagents running now.
+    pub fn running(&self) -> Vec<String> {
+        self.shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Keeps a subagent's token in [`TreeShared::cancels`] while it runs.
+struct CancelEntry {
+    shared: Arc<TreeShared>,
+    id: String,
+}
+
+impl Drop for CancelEntry {
+    fn drop(&mut self) {
+        self.shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
 }
 
 impl Drop for TreeShared {
@@ -315,6 +381,7 @@ impl SubagentRuntime {
             sessions: Mutex::new(BTreeMap::new()),
             next_seq: AtomicU64::new(1),
             active_worktrees: Mutex::new(BTreeMap::new()),
+            cancels: Mutex::new(BTreeMap::new()),
         });
         let runtime = Arc::new(Self {
             config,
@@ -340,6 +407,27 @@ impl SubagentRuntime {
 
     pub(crate) fn can_spawn(&self) -> bool {
         self.depth < self.config.max_depth
+    }
+
+    /// Whether `spawn_subagents` is exposed.
+    pub(crate) fn fresh_enabled(&self) -> bool {
+        self.config.fresh
+    }
+
+    /// The parent's configured tool names and plan mode, for scoping a fresh
+    /// subagent.
+    pub(crate) fn parent_scope(&self) -> Option<(Vec<String>, bool)> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|p| (p.configured_tool_names.clone(), p.plan_mode))
+    }
+
+    pub(crate) fn stopper(&self) -> SubagentStopper {
+        SubagentStopper {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     pub(crate) fn catalog(&self) -> &SubagentCatalog {
@@ -452,7 +540,12 @@ impl SubagentRuntime {
             .or_else(|| resumed_state.as_ref().map(|(_, s)| s.agent_name.clone()))
             .unwrap_or_else(|| "general".to_owned());
 
-        let Some(definition) = self.config.catalog.get(&agent_name).cloned() else {
+        let fresh = args.fresh.is_some();
+        let Some(definition) = args
+            .fresh
+            .clone()
+            .or_else(|| self.config.catalog.get(&agent_name).cloned())
+        else {
             if let Some((id, state)) = resumed_state {
                 self.return_session(id, state);
             }
@@ -528,6 +621,15 @@ impl SubagentRuntime {
 
         // Run SubagentStart hook before acquiring resources or spawning.
         let child_cancel = context.cancel.child_token();
+        self.shared
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(subagent_id.clone(), child_cancel.clone());
+        let _cancel_entry = CancelEntry {
+            shared: Arc::clone(&self.shared),
+            id: subagent_id.clone(),
+        };
         let hook_extra = match parent
             .hooks
             .subagent_start(
@@ -572,7 +674,9 @@ impl SubagentRuntime {
 
         // Shared-workspace write subagents serialize on `shared_write_lock` so
         // two parallel write workers without worktrees never race on the same files.
-        let _write_guard = if !definition.read_only && !use_worktree {
+        // Fresh subagents run in parallel by design; their prompt tells them
+        // to split work by file instead.
+        let _write_guard = if !definition.read_only && !use_worktree && !fresh {
             tokio::select! {
                 biased;
                 () = child_cancel.cancelled() => {
@@ -1117,7 +1221,7 @@ impl SubagentRuntime {
         parent.base_tools.filter(|name, tool| {
             // Never inherit `agent` directly; nested `Harness` registers its own
             // depth-incremented `AgentTool` only when `depth + 1 < max_depth`.
-            if name == AGENT_TOOL_NAME {
+            if name == AGENT_TOOL_NAME || name == SPAWN_TOOL_NAME {
                 return false;
             }
             if host_excluded.contains(name) {

@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::subagent::AGENT_TOOL_NAME;
+use crate::subagent::{AGENT_TOOL_NAME, SPAWN_TOOL_NAME};
 use crate::working_memory::CommandFact;
 
 pub(crate) const SCRIPT: &str = "script";
@@ -78,7 +78,7 @@ pub struct ScriptToolRecord {
 pub(crate) fn stays_native(name: &str) -> bool {
     matches!(
         name,
-        SCRIPT | CATALOG | "view_image" | "skill" | AGENT_TOOL_NAME
+        SCRIPT | CATALOG | "view_image" | "skill" | AGENT_TOOL_NAME | SPAWN_TOOL_NAME
     ) || name.starts_with("keel-ui__")
 }
 

@@ -321,6 +321,12 @@ impl Harness {
         self
     }
 
+    /// Stops single subagents of this harness's runs by id (`None` without
+    /// subagents). Take it before `run`; it stays valid across runs.
+    pub fn subagent_stopper(&self) -> Option<crate::subagent::SubagentStopper> {
+        self.subagents.as_ref().map(|rt| rt.stopper())
+    }
+
     /// Current subagent nesting depth (`0` for a root harness).
     pub fn subagent_depth(&self) -> usize {
         self.subagents.as_ref().map_or(0, |rt| rt.depth())
@@ -336,19 +342,30 @@ impl Harness {
 
     fn attach_subagent_runtime(&mut self, runtime: Arc<SubagentRuntime>) {
         if runtime.can_spawn() {
-            let agent_tool = AgentTool::new(Arc::clone(&runtime), runtime.catalog().clone());
-            let spec = agent_tool.spec();
             let mut merged = self.base_tools.filter(|_, _| true);
-            merged.register(agent_tool);
-            self.tools = Arc::new(merged);
-            if !self
-                .configured_tools
-                .iter()
-                .any(|existing| existing.name == AGENT_TOOL_NAME)
-            {
-                self.configured_tools.push(spec);
-                self.configured_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut specs = Vec::new();
+            // With fresh subagents on, an empty catalog means no `agent` tool.
+            if !runtime.fresh_enabled() || !runtime.catalog().is_empty() {
+                let agent_tool = AgentTool::new(Arc::clone(&runtime), runtime.catalog().clone());
+                specs.push(agent_tool.spec());
+                merged.register(agent_tool);
             }
+            if runtime.fresh_enabled() {
+                let spawn_tool = crate::subagent::SpawnTool::new(Arc::clone(&runtime));
+                specs.push(spawn_tool.spec());
+                merged.register(spawn_tool);
+            }
+            self.tools = Arc::new(merged);
+            for spec in specs {
+                if !self
+                    .configured_tools
+                    .iter()
+                    .any(|existing| existing.name == spec.name)
+                {
+                    self.configured_tools.push(spec);
+                }
+            }
+            self.configured_tools.sort_by(|a, b| a.name.cmp(&b.name));
             self.sync_advertised_tools();
         }
         self.subagents = Some(runtime);
@@ -1591,7 +1608,9 @@ impl Harness {
                         return ToolOutcome::error(message);
                     }
                     let run_tool = async {
-                        if tool_name == AGENT_TOOL_NAME {
+                        if tool_name == AGENT_TOOL_NAME
+                            || tool_name == crate::subagent::SPAWN_TOOL_NAME
+                        {
                             crate::subagent::PARENT_CALL_ID
                                 .scope(call_id.clone(), tool.execute(arguments, &context))
                                 .await
