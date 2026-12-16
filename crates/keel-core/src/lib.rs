@@ -17,6 +17,7 @@ pub mod skills;
 pub mod store;
 pub mod subagent;
 pub mod test_loop;
+mod timing;
 pub mod tokens;
 pub mod working_memory;
 
@@ -59,6 +60,7 @@ pub use test_loop::{
     TestOutcome, TestRun, TestStatus, VERIFY_PROMPT_PREFIX, is_test_command, parse_test_output,
     test_command, verification_prompt,
 };
+pub use timing::{TimingPhase, TimingProbe, TimingSample};
 pub use tokens::{
     estimate_message_tokens, estimate_messages_tokens, estimate_request_input_tokens,
     estimate_text_tokens, estimate_tools_tokens,

@@ -1359,26 +1359,25 @@ async fn chat(args: &[String]) -> Result<(), String> {
         }
         if chat.require_changes {
             match stop {
-                RunStop::EndTurn
-                | RunStop::MaxTurns
-                | RunStop::TaskTimeout
-                | RunStop::Stalled(_)
-                | RunStop::PrematureFinish(_) => {
-                    require_workspace_changes(&workspace_root)?;
-                }
                 RunStop::Failed => {
                     return Err(
                         "--require-changes: the turn failed before workspace changes could be checked"
-                            .to_owned(),
+                            .into(),
                     );
                 }
                 RunStop::Cancelled => {
                     return Err(
                         "--require-changes: the run was cancelled before workspace changes could be checked"
-                            .to_owned(),
+                            .into(),
                     );
                 }
+                // Preserve the dedicated exit 3 for the benchmark's
+                // unchanged-workspace retry, even if the guard cut the turn.
+                _ => require_workspace_changes(&workspace_root)?,
             }
+        }
+        if stop.is_harness_cut() {
+            return Err(format!("turn did not complete ({})", stop.as_str()));
         }
         return Ok(());
     }
@@ -2226,7 +2225,8 @@ chat:
   new flag or KEEL_CACHE value overrides it for that run. With --prompt and
   --require-changes, a run that leaves `git status --short` empty exits 3 with
   a retry hint, so a benchmark adapter can re-prompt once. A failed or
-  cancelled turn is still an error, not an empty run. The check is exactly
+  cancelled turn is still an error, not an empty run. One-shot runs cut by a
+  harness limit also exit nonzero and preserve any partial report. The check is exactly
   `git status --short`: untracked files count and ignored files do not.
   --test-loop tracks visible `bash` test commands (pytest, cargo
   test, make test, and similar runners), records the latest failing test names

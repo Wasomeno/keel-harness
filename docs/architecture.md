@@ -447,12 +447,13 @@ same bytes.
 The replacement view is, in order:
 
 1. the system prompt (unchanged; it lives on the request, not in history),
-2. the newest plain user message, always kept verbatim even when it alone
-   exceeds the user budget, then older plain user messages newest-first while
-   the kept total stays strictly below `min(20_000, context_window / 4)`
+2. an optional historical quote from the first user input that did not fit,
+3. the newest plain user message, always kept verbatim even when it alone
+   exceeds the user budget, and preceding whole messages selected newest-first
+   while the total stays strictly below `min(20_000, context_window / 4)`
    estimated tokens (and below the room left by the system prompt, tools,
-   pending input and output budget), restored to their original order,
-3. one user message built by `summary_message`: `SUMMARY_PREFIX` from
+   summary, pending input and output budget), restored to their original order,
+4. one user message built by `summary_message`: `SUMMARY_PREFIX` from
    `crates/keel-core/src/prompts/compaction_prefix.md`, the prose summary, then
    the rendered working-memory block when there is one.
 
@@ -462,6 +463,19 @@ Assistant turns, tool calls and tool results never cross the cut: a call and its
 result leave together, and `repair_transcript` on the view synthesizes no
 results. The view is not mutated further by repair; repair still runs on every
 request as usual.
+
+Whole messages have priority. If the next older turn is plain text admitted
+through `Session::step` or its streaming variants, any remaining user budget
+can carry up to 512 estimated tokens of complete lines from its end and
+beginning. This preserves, for example, a one-line constraint above a large
+paste even if the summary omits it. The quote stays in the user role, before
+newer corrections, and conveys no new authorization. It is not counted in
+`kept_user_messages`. The session uses opaque local message IDs to identify
+admitted inputs and previous quotes, not tags in the text. Older unmarked
+turns still qualify for whole-message retention, not extraction. A later cut
+may keep the quote unchanged if it fits; it never skips over a dropped turn
+to recover it. This does not guarantee retention of details buried in the
+middle, very long lines, or earlier turns.
 
 The view is then checked as the next request: system, view, pending input,
 tools and the next output budget must be strictly below the window, matching
@@ -789,9 +803,24 @@ prefix; the patch itself is never stripped or shifted. A header-count mismatch
 reports the declared and actual body counts and says to fix the header or use
 `edit`; a Codex-style `*** End Patch` is rejected as not part of a unified
 diff. Only after every file validates are the files replaced through the
-same atomic `edit_file`/`write_file` path. A write failure rolls the already
-written files back best-effort. The tool is deliberately narrower than
-`git apply`: no binary patches, mode changes, copies, renames, dry-run or fuzz.
+same atomic `edit_file`/`write_file` path. The tool checks the preimage
+before each write and reads back the postimages before reporting success.
+On failure, it attempts to restore acknowledged writes only while their
+postimages still match. It then checks the attempted targets against their
+original contents or absence. A residual or unreadable target, or a newly
+created parent directory left behind, is reported as an unknown effect.
+This is a byte and presence check, not transaction isolation, metadata
+restoration, or a guarantee against concurrent writers. The tool is narrower
+than `git apply`: no binary patches, mode changes, copies, renames, dry-run
+or fuzz.
+
+For scoped Unix workspaces that opt in, successful `write`, `edit`, and
+single-file `apply_patch` can return bounded observed text for an app diff.
+The tool must observe the preimage (or known absence) and read back the
+expected postimage. An unscoped workspace, unreadable or oversized file,
+unsupported input, or ambiguous preview gets no diff. Multi-file patches
+retain their tool outcome but don't invent a single-file preview. The
+evidence is app-facing metadata, not model tool-result text.
 
 Every built-in's `spec().description` has four labelled lines: `Use when`,
 `Prefer`, `Returns`, and `On failure`. The `Prefer` line is where the model is
@@ -1044,25 +1073,27 @@ frame names an event and an output item, `response.completed` is the terminal
 event (there is no `[DONE]`), and reasoning comes back as an opaque
 `encrypted_content` blob with an item id. keel stores both in the part's
 signature as JSON so a `store: false` transcript can be replayed without
-server-side state. A tool call is addressed by `call_id`, not by item id, and is
-emitted once at `output_item.done`, which is the event that carries the name and
-the complete arguments.
+server-side state. A tool call is addressed by `call_id`, not by item id.
+`output_item.done` supplies the name and complete arguments. The decoder
+holds that call until the response itself confirms completion.
 
 Event contract:
 
 - `TextDelta` / `ReasoningDelta` / `ToolInputDelta` are progress only.
 - `TextEnd` / `ReasoningEnd` / `ToolInputEnd` / `ToolCall` are authoritative.
 - `Usage` is cumulative; the assembler assigns, it does not add.
-- `Done` is mandatory. `Error` may arrive before it.
+- A provider-confirmed `Done` or an `Error` ends the stream. Progress
+  and raw end-of-file do not prove completion.
 - Event `index` values are stable slots; ordering of parts is by index.
 - Tool calls are keyed by `index` when the provider sends one, and by call `id`
   otherwise. Gemini's OpenAI-compatible endpoint sends parallel calls one per
   chunk with no index; keying by index alone merged them into one malformed
-  call. A turn that produced calls is normalized to `ToolUse` even when the
-  provider labelled it `stop`.
-- A stream that ends without a `finish_reason` still produces `Done`, preceded
-  by a `Warning`; silence there would look like a clean completion of a
-  truncated turn.
+  call. Chat may normalize an explicit `stop` with complete calls to
+  `ToolUse` for compatible providers. A terminal length, refusal, filter or
+  cancellation never releases pending tool calls.
+- An unconfirmed end of stream reports a retryable network error; the primary
+  attempt budget still governs replay. An explicit compatible stop may finish
+  at a clean transport close without a separate marker.
 
 ## Prompt caching
 
@@ -1198,43 +1229,51 @@ is unaffected, while a provider that sends headers and then goes silent is
 bounded. The timer is clamped at 30 years so re-arming cannot overflow.
 
 A terminal event ends the stream: once the decoder queues `Done` or `Error`, the
-rest of the HTTP body is ignored. OpenAI Responses emits `Done` at
-`response.completed`, so an open body after a complete turn is not turned into a
-timeout. Chat and Anthropic emit `Done` only when the body closes; an open body
-after their end marker is still bounded by the idle timer.
+rest of the HTTP body is ignored. Responses uses `response.completed`; Chat
+and Messages end at their respective `[DONE]` and `message_stop` markers.
+Compatible Chat or Messages streams can also finish at a clean close with a
+valid explicit stop reason. Pending tool calls still require a compatible
+successful terminal. A body left open without a terminal event remains subject
+to the idle timeout.
 
 A non-2xx response reads its error body under a 30 s total cap, or the idle
 bound when that is smaller. A stalled error body is classified from the HTTP
 status and carries the status code, so a stalled 429/5xx body cannot block
 `stream_with_retry` before its retry, and a stalled 401 stays non-retryable.
 
-The streaming timer lives in `EventStream`, after `Client::stream_with_retry`
-has returned. The transport retries only before a successful response stream
-opens; once a 2xx stream is handed to the caller it never retries. The error
-still reaches the harness's turn-boundary policy, which may replay the turn
+The streaming timer lives in `EventStream` after `Client::stream` returns.
+Once a successful response stream is handed to the caller, transport never
+replays it. The error reaches the harness's per-step policy, which may retry
 under the existing repair rules (see [Retry boundary](#retry-boundary)).
 Embedders can override the bound with `Client::with_stream_idle_timeout`.
 
 ## Retry boundary
 
-Retry happens at two layers, and neither is silent.
+The harness gives each model step one allowance for primary requests.
+By default that is one request plus at most two retries, whether failures occur
+before the stream opens or while reading it. A follow-up model step after tool
+results gets a fresh allowance. `--max-attempts` changes this limit.
 
-**Pre-stream.** `Client::stream_with_retry` retries a connect failure, a 429, a
-5xx or `overloaded` while opening the stream, honouring `retry-after` up to the
-policy's cap. Nothing has reached the caller yet, so replay is free.
+Each primary request calls `Client::stream` once. For a retryable failure,
+`Harness` applies `RetryPolicy` to the cumulative count for the step and emits
+one `RunEvent::Retrying` with the failed request number, typed cause summary,
+and backoff. The next request number is the failed request number plus one.
+Provider `Retry-After` hints are honored up to the policy's cap. Cancellation
+interrupts the backoff and prevents the next request.
 
-**Turn boundary.** Once output has arrived, replay is a session decision.
-`Harness` asks `RetryPolicy::decide` about the typed `StepOutcome::error`; a
-retryable kind re-runs the turn with no new user input. The failed attempt stays
-in history — repair drops it from the next request, which is what makes the
-replay safe — and the loop emits `RunEvent::Retrying` before the backoff so the
-caller can say so. A cancelled run does not wait the backoff out.
+Input is committed once when a stream opens. A failed streamed reply stays in
+history, but `repair_transcript` excludes it from the next request. Tool calls
+from failed replies are never executed. Invalid requests, auth, quota, decode,
+and abort errors are not retried. Exhaustion preserves the terminal provider
+failure instead of replacing it with a synthetic limit error.
 
-A failure that cannot succeed by repeating the same request is not retried:
-invalid request, auth, quota, decode, abort. A context overflow is the special
-case: the session compacts once and replays the request once (see
-[Compaction](#compaction)); a second overflow is a normal failure. Model
-fallback is not implemented (O-004 remainder).
+When budget remains, context overflow can trigger one compaction and one
+primary replay for that step (see [Compaction](#compaction)). The summary is a
+distinct side request, not another primary model attempt; it and standalone
+`Session` calls keep `Client::stream_with_retry` for pre-stream failures.
+Context recovery does not reset the primary allowance; if exhausted, the
+original overflow is returned without another summary. Model fallback is not
+implemented (O-004 remainder).
 
 ## Catalog
 

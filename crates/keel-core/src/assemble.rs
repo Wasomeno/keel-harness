@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use keel_llm_types::{
-    Content, LlmError, LlmEvent, Message, Part, Source, StopReason, ToolCallId, Usage,
+    Content, ErrorKind, LlmError, LlmEvent, Message, Part, Source, StopReason, ToolCallId, Usage,
 };
 
 #[derive(Clone, Debug)]
@@ -150,8 +150,33 @@ impl Assembler {
 
     pub fn finish(self) -> Turn {
         let mut parts = Vec::new();
-        let mut has_tool = false;
-
+        let stop = self.stop.unwrap_or(StopReason::Error);
+        let mut error = self.error;
+        let mut saw_tool = false;
+        let mut unfinished_tool = false;
+        for slot in self.slots.values() {
+            if let Slot::Tool { call_id, name, .. } = slot {
+                saw_tool = true;
+                unfinished_tool |= call_id.as_str().is_empty() || name.is_empty();
+            }
+        }
+        if error.is_none() {
+            error = match self.stop {
+                None => Some(LlmError::new(
+                    ErrorKind::Network,
+                    "provider stream ended without confirming completion",
+                )),
+                Some(StopReason::ToolUse) if !saw_tool || unfinished_tool => Some(
+                    LlmError::decode("provider did not finish declaring its tool calls"),
+                ),
+                Some(StopReason::EndTurn | StopReason::StopSequence) if saw_tool => Some(
+                    LlmError::decode("provider ended the response without confirming tool use"),
+                ),
+                Some(StopReason::Error) => Some(LlmError::decode("provider reported an error")),
+                _ => None,
+            };
+        }
+        let accept_tools = stop == StopReason::ToolUse && error.is_none();
         for slot in self.slots.into_values() {
             match slot {
                 Slot::Text(text) => {
@@ -175,8 +200,7 @@ impl Assembler {
                     call_id,
                     name,
                     args,
-                } => {
-                    has_tool = true;
+                } if accept_tools => {
                     parts.push(Part {
                         content: Content::ToolCall {
                             id: call_id,
@@ -186,20 +210,15 @@ impl Assembler {
                         source: None,
                     });
                 }
+                Slot::Tool { .. } => {}
             }
         }
-
-        let stop = self.stop.unwrap_or(if has_tool {
-            StopReason::ToolUse
-        } else {
-            StopReason::EndTurn
-        });
 
         Turn {
             parts,
             usage: self.usage,
             stop,
-            error: self.error,
+            error,
             warnings: self.warnings,
         }
     }
@@ -286,6 +305,17 @@ mod tests {
             call_id: ToolCallId::new("call_1"),
             arguments: "{\"path\":\"a\"}".to_owned(),
         });
+        assembler.apply(LlmEvent::ToolCall {
+            index: 0,
+            call: keel_llm_types::ToolCall {
+                id: ToolCallId::new("call_1"),
+                name: "read_file".to_owned(),
+                arguments: "{\"path\":\"a\"}".to_owned(),
+            },
+        });
+        assembler.apply(LlmEvent::Done {
+            stop: StopReason::ToolUse,
+        });
         let call = assembler
             .finish()
             .parts
@@ -296,6 +326,51 @@ mod tests {
             })
             .unwrap();
         assert_eq!(call, "{\"path\":\"a\"}");
+    }
+
+    #[test]
+    fn a_tool_needs_an_authoritative_call_and_compatible_completion() {
+        for (reason, final_call, errors) in [
+            (None, true, true),
+            (Some(StopReason::ToolUse), false, true),
+            (Some(StopReason::EndTurn), true, true),
+            (Some(StopReason::MaxTokens), true, false),
+            (Some(StopReason::Refusal), true, false),
+            (Some(StopReason::ContentFilter), true, false),
+            (Some(StopReason::Aborted), true, false),
+        ] {
+            let mut assembler = Assembler::new();
+            assembler.apply(LlmEvent::TextEnd {
+                index: 0,
+                text: "Partial fixture text.".into(),
+            });
+            assembler.apply(LlmEvent::ToolInputEnd {
+                index: 1,
+                call_id: ToolCallId::new("fixture-1"),
+                arguments: "{}".into(),
+            });
+            if final_call {
+                assembler.apply(LlmEvent::ToolCall {
+                    index: 1,
+                    call: keel_llm_types::ToolCall {
+                        id: ToolCallId::new("fixture-1"),
+                        name: "fixture_read".into(),
+                        arguments: "{}".into(),
+                    },
+                });
+            }
+            if let Some(stop) = reason {
+                assembler.apply(LlmEvent::Done { stop });
+            }
+            let turn = assembler.finish();
+            assert_eq!(turn.stop, reason.unwrap_or(StopReason::Error));
+            assert_eq!(turn.error.is_some(), errors, "{reason:?}");
+            assert_eq!(turn.parts.len(), 1);
+            assert_eq!(
+                turn.parts[0].content.as_text(),
+                Some("Partial fixture text.")
+            );
+        }
     }
 
     #[test]
@@ -325,6 +400,9 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: "{}".to_owned(),
             },
+        });
+        assembler.apply(LlmEvent::Done {
+            stop: StopReason::ToolUse,
         });
         let source = Source {
             protocol: keel_llm_types::ProtocolId::OpenAiChat,

@@ -370,7 +370,7 @@ struct OpenAiResponsesDecoder {
     started: bool,
     usage: Usage,
     saw_usage: bool,
-    any_tool: bool,
+    saw_refusal: bool,
     done: bool,
     warned_signature: bool,
 }
@@ -383,7 +383,7 @@ impl OpenAiResponsesDecoder {
             started: false,
             usage: Usage::default(),
             saw_usage: false,
-            any_tool: false,
+            saw_refusal: false,
             done: false,
             warned_signature: false,
         }
@@ -427,7 +427,7 @@ impl OpenAiResponsesDecoder {
     fn finish_item(&mut self, item: &Value, events: &mut Vec<LlmEvent>) {
         let item_id = item.get("id").and_then(Value::as_str).unwrap_or("item");
         match item.get("type").and_then(Value::as_str) {
-            Some("function_call") => self.finish_tool(item_id, item, events),
+            Some("function_call") => self.finish_tool(item_id, item),
             Some("reasoning") => self.finish_reasoning(item_id, item, events),
             Some("message") => self.finish_text(item_id, item, events),
             _ => {}
@@ -435,6 +435,7 @@ impl OpenAiResponsesDecoder {
     }
 
     fn finish_text(&mut self, item_id: &str, item: &Value, events: &mut Vec<LlmEvent>) {
+        self.saw_refusal |= is_refusal_item(item);
         let (index, done) = {
             let slot = self.slot(item_id);
             if !slot.text.is_empty() {
@@ -531,65 +532,115 @@ impl OpenAiResponsesDecoder {
         }
     }
 
-    fn finish_tool(&mut self, item_id: &str, item: &Value, events: &mut Vec<LlmEvent>) {
-        let (index, call_id, name, arguments, done) = {
-            let slot = self.slot(item_id);
-            if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
-                slot.args = arguments.to_owned();
-            }
-            if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
-                slot.call_id = Some(ToolCallId::new(call_id));
-            }
-            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                slot.name = name.to_owned();
-            }
-            (
-                slot.index,
-                slot.call_id.clone(),
-                slot.name.clone(),
-                slot.args.clone(),
-                slot.tool_done,
-            )
-        };
-        if done {
+    fn finish_tool(&mut self, item_id: &str, item: &Value) {
+        let slot = self.slot(item_id);
+        if slot.tool_done {
             return;
         }
-        self.slots.get_mut(item_id).expect("slot exists").tool_done = true;
-        self.any_tool = true;
-
-        let id = call_id.unwrap_or_else(|| ToolCallId::new(item_id));
-        events.push(LlmEvent::ToolInputEnd {
-            index,
-            call_id: id.clone(),
-            arguments: arguments.clone(),
-        });
-        events.push(LlmEvent::ToolCall {
-            index,
-            call: ToolCall {
-                id,
-                name,
-                arguments,
-            },
-        });
+        slot.kind = SlotKind::FunctionCall;
+        if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
+            slot.args = arguments.to_owned();
+        }
+        if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
+            slot.call_id = Some(ToolCallId::new(call_id));
+        }
+        if let Some(name) = item.get("name").and_then(Value::as_str) {
+            slot.name = name.to_owned();
+        }
+        // The item can be closed but still unusable, and a usable item alone
+        // is not permission to run it before the enclosing response completes.
+        slot.tool_done = !slot.name.is_empty()
+            && item
+                .get("status")
+                .is_none_or(|status| status == "completed");
     }
 
-    fn completed(&mut self, value: &Value, events: &mut Vec<LlmEvent>) {
+    fn terminal_usage(&mut self, value: &Value, events: &mut Vec<LlmEvent>) {
         if let Some(usage) = value.pointer("/response/usage") {
             self.usage = parse_usage(usage);
             self.saw_usage = true;
             events.push(LlmEvent::Usage(self.usage));
         }
-        let reason = value
-            .pointer("/response/incomplete_details/reason")
-            .and_then(Value::as_str);
-        let stop = if self.any_tool {
-            StopReason::ToolUse
-        } else if reason == Some("max_output_tokens") {
-            StopReason::MaxTokens
-        } else {
-            StopReason::EndTurn
-        };
         self.done = true;
+    }
+
+    fn completed(&mut self, value: &Value, events: &mut Vec<LlmEvent>) {
+        self.terminal_usage(value, events);
+        // A compatible endpoint may send the authoritative completed item
+        // only in the terminal response rather than in output_item.done.
+        let output = value.pointer("/response/output").and_then(Value::as_array);
+        if self.saw_refusal || output.is_some_and(|items| items.iter().any(is_refusal_item)) {
+            self.slots.clear();
+            events.push(LlmEvent::Done {
+                stop: StopReason::Refusal,
+            });
+            return;
+        }
+        if let Some(output) = output {
+            for item in output {
+                if item.get("type").and_then(Value::as_str) == Some("function_call")
+                    && item.get("status").and_then(Value::as_str) == Some("completed")
+                    && let Some(id) = item.get("id").and_then(Value::as_str)
+                {
+                    self.finish_tool(id, item);
+                }
+            }
+        }
+        let mut tools: Vec<_> = std::mem::take(&mut self.slots)
+            .into_values()
+            .filter(|slot| slot.kind == SlotKind::FunctionCall)
+            .collect();
+        if tools.iter().any(|slot| !slot.tool_done) {
+            events.push(LlmEvent::Error(LlmError::new(
+                ErrorKind::Network,
+                "openai-responses: response completed with an unfinished tool item",
+            )));
+            return;
+        }
+        let stop = if tools.is_empty() {
+            StopReason::EndTurn
+        } else {
+            StopReason::ToolUse
+        };
+        tools.sort_by_key(|slot| slot.index);
+        for slot in tools {
+            let id = slot
+                .call_id
+                .unwrap_or_else(|| ToolCallId::new(&slot.item_id));
+            events.push(LlmEvent::ToolInputEnd {
+                index: slot.index,
+                call_id: id.clone(),
+                arguments: slot.args.clone(),
+            });
+            events.push(LlmEvent::ToolCall {
+                index: slot.index,
+                call: ToolCall {
+                    id,
+                    name: slot.name,
+                    arguments: slot.args,
+                },
+            });
+        }
+        events.push(LlmEvent::Done { stop });
+    }
+
+    fn incomplete(&mut self, value: &Value, events: &mut Vec<LlmEvent>) {
+        self.terminal_usage(value, events);
+        self.slots.clear();
+        let stop = match value
+            .pointer("/response/incomplete_details/reason")
+            .and_then(Value::as_str)
+        {
+            Some("max_output_tokens") => StopReason::MaxTokens,
+            Some("content_filter") => StopReason::ContentFilter,
+            _ => {
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::InvalidRequest,
+                    "openai-responses: incomplete response without a supported stop reason",
+                )));
+                return;
+            }
+        };
         events.push(LlmEvent::Done { stop });
     }
 }
@@ -597,7 +648,7 @@ impl OpenAiResponsesDecoder {
 impl StreamDecoder for OpenAiResponsesDecoder {
     fn frame(&mut self, data: &str) -> Result<Vec<LlmEvent>, LlmError> {
         let data = data.trim();
-        if data.is_empty() {
+        if data.is_empty() || self.done {
             return Ok(Vec::new());
         }
 
@@ -632,7 +683,8 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                     self.finish_item(item, &mut events);
                 }
             }
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                self.saw_refusal |= kind == "response.refusal.delta";
                 let item_id = value
                     .get("item_id")
                     .and_then(Value::as_str)
@@ -653,13 +705,15 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                     });
                 }
             }
-            "response.output_text.done" => {
+            "response.output_text.done" | "response.refusal.done" => {
+                let refusal = kind == "response.refusal.done";
+                self.saw_refusal |= refusal;
                 let item_id = value
                     .get("item_id")
                     .and_then(Value::as_str)
                     .unwrap_or("text");
                 let text = value
-                    .get("text")
+                    .get(if refusal { "refusal" } else { "text" })
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let (index, done) = {
@@ -730,6 +784,9 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                 if !delta.is_empty() {
                     let (index, call_id) = {
                         let slot = self.slot(item_id);
+                        if slot.tool_done {
+                            return Ok(events);
+                        }
                         slot.kind = SlotKind::FunctionCall;
                         slot.args.push_str(delta);
                         (
@@ -752,13 +809,42 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                     .and_then(Value::as_str)
                     .unwrap_or("call");
                 if let Some(arguments) = value.get("arguments").and_then(Value::as_str) {
-                    // The end event is authoritative, but `output_item.done`
-                    // carries the call id and name, so the single `ToolInputEnd`
-                    // and `ToolCall` are emitted there.
-                    self.slot(item_id).args = arguments.to_owned();
+                    // Prefer arguments from the end event until the item is
+                    // closed. Only the response terminal releases ToolCall.
+                    let slot = self.slot(item_id);
+                    if !slot.tool_done {
+                        slot.kind = SlotKind::FunctionCall;
+                        slot.args = arguments.to_owned();
+                    }
                 }
             }
-            "response.completed" | "response.incomplete" => self.completed(&value, &mut events),
+            "response.completed"
+                if value.pointer("/response/status").and_then(Value::as_str)
+                    == Some("incomplete") =>
+            {
+                self.incomplete(&value, &mut events);
+            }
+            "response.completed" => {
+                match value.pointer("/response/status").and_then(Value::as_str) {
+                    None | Some("completed") => self.completed(&value, &mut events),
+                    Some("cancelled" | "canceled") => {
+                        self.terminal_usage(&value, &mut events);
+                        self.slots.clear();
+                        events.push(LlmEvent::Done {
+                            stop: StopReason::Aborted,
+                        });
+                    }
+                    Some(_) => {
+                        self.terminal_usage(&value, &mut events);
+                        self.slots.clear();
+                        events.push(LlmEvent::Error(LlmError::new(
+                            ErrorKind::InvalidRequest,
+                            "openai-responses: completion event carried a non-complete status",
+                        )));
+                    }
+                }
+            }
+            "response.incomplete" => self.incomplete(&value, &mut events),
             "response.failed" => {
                 let message = value
                     .pointer("/response/error/message")
@@ -785,8 +871,9 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                     code,
                 ));
             }
-            "response.cancelled" => {
-                self.done = true;
+            "response.cancelled" | "response.canceled" => {
+                self.terminal_usage(&value, &mut events);
+                self.slots.clear();
                 events.push(LlmEvent::Done {
                     stop: StopReason::Aborted,
                 });
@@ -803,7 +890,7 @@ impl StreamDecoder for OpenAiResponsesDecoder {
         }
 
         let mut events = Vec::new();
-        let mut slots: Vec<Slot> = self.slots.values().cloned().collect();
+        let mut slots: Vec<_> = std::mem::take(&mut self.slots).into_values().collect();
         slots.sort_by_key(|slot| slot.index);
 
         for slot in slots {
@@ -821,26 +908,6 @@ impl StreamDecoder for OpenAiResponsesDecoder {
                         signature: None,
                     });
                 }
-                SlotKind::FunctionCall if !slot.tool_done => {
-                    let id = slot
-                        .call_id
-                        .clone()
-                        .unwrap_or_else(|| ToolCallId::new(&slot.item_id));
-                    events.push(LlmEvent::ToolInputEnd {
-                        index: slot.index,
-                        call_id: id.clone(),
-                        arguments: slot.args.clone(),
-                    });
-                    events.push(LlmEvent::ToolCall {
-                        index: slot.index,
-                        call: ToolCall {
-                            id,
-                            name: slot.name,
-                            arguments: slot.args,
-                        },
-                    });
-                    self.any_tool = true;
-                }
                 _ => {}
             }
         }
@@ -848,19 +915,23 @@ impl StreamDecoder for OpenAiResponsesDecoder {
         if !self.saw_usage {
             events.push(LlmEvent::Usage(self.usage));
         }
-        events.push(LlmEvent::Warning(
-            "openai-responses: stream ended without response.completed".to_owned(),
-        ));
-        events.push(LlmEvent::Done {
-            stop: if self.any_tool {
-                StopReason::ToolUse
-            } else {
-                StopReason::EndTurn
-            },
-        });
+        events.push(LlmEvent::Error(LlmError::new(
+            ErrorKind::Network,
+            "openai-responses: stream ended without a confirmed response terminal",
+        )));
         self.done = true;
         Ok(events)
     }
+}
+
+fn is_refusal_item(item: &Value) -> bool {
+    item.get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+        })
 }
 
 /// Rebuilds a reasoning input item from a stored signature.

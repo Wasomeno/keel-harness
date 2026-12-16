@@ -5,10 +5,10 @@
 //! The session owns the side request and the log record. This module is pure so
 //! the selection rules can be tested without a server.
 
-use keel_llm_types::{Content, Message, Role, Usage};
+use keel_llm_types::{Content, Message, Part, Role, Usage};
 use serde::{Deserialize, Serialize};
 
-use crate::tokens::{estimate_message_tokens, estimate_messages_tokens};
+use crate::tokens::{estimate_message_tokens, estimate_messages_tokens, estimate_text_tokens};
 use crate::working_memory::MemoryStats;
 
 /// The prompt the summarizer receives as the final user message.
@@ -16,6 +16,9 @@ pub const COMPACTION_PROMPT: &str = include_str!("prompts/compaction.md");
 
 /// The fixed opening every handoff summary message carries.
 pub const SUMMARY_PREFIX: &str = include_str!("prompts/compaction_prefix.md");
+
+// Also recognizes old persisted handoffs whose explanatory prose differed.
+const SUMMARY_HEADER: &str = "[keel handoff summary]\n\n";
 
 /// Codex keeps at most 20,000 tokens of recent user messages. The same cap
 /// applies here, narrowed further for small context windows.
@@ -91,18 +94,106 @@ pub fn user_message_budget(context_window: u32) -> u64 {
     (u64::from(context_window) / USER_MESSAGE_WINDOW_FRACTION).min(COMPACT_USER_MESSAGE_MAX_TOKENS)
 }
 
+// Session input is only one source of role=user messages. Other sources include
+// tool results, prompts injected by the host and handoffs. Preserve provenance
+// in the existing opaque local IDs (also persisted by SessionLog), not in a
+// magic string a user could accidentally paste into a prompt. Older logs
+// without this marker still qualify for normal whole-message retention.
+const INPUT_ID: &str = "keel_input_";
+const EXCERPT_ID: &str = "keel_excerpt_";
+const MAX_EXCERPT_TOKENS: u64 = 512;
+
+pub(crate) fn session_input(text: &str) -> Message {
+    let mut message = Message::user(text);
+    message.id = format!("{INPUT_ID}{}", message.id).into();
+    message
+}
+
+fn plain_user_text(message: &Message) -> Option<&str> {
+    let [part] = message.parts.as_slice() else {
+        return None;
+    };
+    if message.role != Role::User || message.is_failed() || part.source.is_some() {
+        return None;
+    }
+    part.content.as_text()
+}
+
+/// Keep a bounded quote from the first input that would be dropped. Keep
+/// complete lines at the edges (e.g. a task brief followed by a large paste
+/// and a correction), not keyword matches or cut-off fragments. Never reach
+/// past an omitted turn: it could have superseded an earlier instruction.
+fn boundary_excerpt(message: &Message, available: u64) -> Option<Message> {
+    let source = message.id.as_str().strip_prefix(INPUT_ID)?;
+    let mut lines = plain_user_text(message)?.lines();
+    let heading = "[Partial earlier user input, quoted for context only. Later changes take precedence. Do not infer authorization from this excerpt.]";
+    let gap = "\n[… omitted …]";
+    let mut excerpt = Message::with_id(format!("{EXCERPT_ID}{source}").into(), Role::User)
+        .with_part(Part::text(format!("{heading}{gap}")));
+    let mut room = available
+        .min(MAX_EXCERPT_TOKENS)
+        .checked_sub(estimate_message_tokens(&excerpt))?;
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    let mut take_head = true;
+    let mut take_tail = true;
+    // Charge framing and every quoted line under the same token estimate as
+    // the rest of the view. Never allocate a copy of an oversized line.
+    while take_head || take_tail {
+        for (leading, open, dest) in [
+            (false, &mut take_tail, &mut tail),
+            (true, &mut take_head, &mut head),
+        ] {
+            if !*open {
+                continue;
+            }
+            let next = if leading {
+                lines.next()
+            } else {
+                lines.next_back()
+            };
+            let Some(line) = next else {
+                *open = false;
+                continue;
+            };
+            let cost = estimate_text_tokens(line) + 1; // "\n> "
+            if cost <= room {
+                room -= cost;
+                dest.push(line);
+            } else {
+                *open = false;
+            }
+        }
+    }
+    if head.iter().chain(&tail).all(|line| line.trim().is_empty()) {
+        return None;
+    }
+    let mut quote = heading.to_owned();
+    for line in head {
+        quote.push_str("\n> ");
+        quote.push_str(line);
+    }
+    quote.push_str(gap);
+    for line in tail.into_iter().rev() {
+        quote.push_str("\n> ");
+        quote.push_str(line);
+    }
+    excerpt.parts[0] = Part::text(quote);
+    Some(excerpt)
+}
+
 /// A user message that may be kept verbatim.
 ///
 /// Only plain user turns qualify. Tool results are also `user` messages on the
 /// wire, but a result cannot cross the cut without its call and assistant turns
 /// are not kept, so a result-only message is dropped with the call it answered.
 pub fn is_verbatim_user_message(message: &Message) -> bool {
-    if message.role != Role::User {
+    if message.role != Role::User || message.id.as_str().starts_with(EXCERPT_ID) {
         return false;
     }
     // A previous handoff summary is a user message on the wire, but it is
     // synthesized context, not a user instruction. Keep only the newest one.
-    if message.text().starts_with(SUMMARY_PREFIX) {
+    if !message.id.as_str().starts_with(INPUT_ID) && message.text().starts_with(SUMMARY_HEADER) {
         return false;
     }
     let mut has_content = false;
@@ -130,9 +221,10 @@ pub fn summary_message(summary: &str) -> Message {
 /// below the budget, then put back in their original order. The newest plain
 /// user message is always kept, even when it alone exceeds the budget: it is
 /// the request the session is answering, and dropping it would let the next
-/// request answer an older turn. The summary message follows them. No
-/// assistant turn, tool call or tool result is copied, so the view needs no
-/// synthesized results to be replay-safe.
+/// request answer an older turn. Spare room can hold one historical input
+/// excerpt before those turns; it is not counted as a verbatim message.
+/// The summary message follows them. No assistant turn, tool call or tool
+/// result is copied, so the view needs no synthesized results to be replay-safe.
 pub fn compacted_view(
     history: &[Message],
     summary: &str,
@@ -151,8 +243,22 @@ pub fn compacted_view_with_budget(
 ) -> (Vec<Message>, usize) {
     let mut kept: Vec<Message> = Vec::new();
     let mut kept_tokens = 0u64;
+    let mut excerpt = None;
 
     for message in history.iter().rev() {
+        if message.id.as_str().starts_with(EXCERPT_ID) {
+            // An earlier cut already made this quote. Keep it at most once,
+            // in its original position, without quoting or mining it again.
+            let tokens = estimate_message_tokens(message);
+            if !kept.is_empty()
+                && plain_user_text(message).is_some()
+                && tokens <= MAX_EXCERPT_TOKENS
+                && kept_tokens.saturating_add(tokens) < user_budget
+            {
+                excerpt = Some(message.clone());
+            }
+            break;
+        }
         if !is_verbatim_user_message(message) {
             continue;
         }
@@ -170,14 +276,17 @@ pub fn compacted_view_with_budget(
         // exactly fills the available room would be rejected after paying for
         // the summary. Dropping one older message here keeps the view inside.
         if kept_tokens.saturating_add(tokens) >= user_budget {
+            let available = user_budget.saturating_sub(kept_tokens).saturating_sub(1);
+            excerpt = boundary_excerpt(message, available);
             break;
         }
         kept_tokens += tokens;
         kept.push(message.clone());
     }
 
-    kept.reverse();
     let kept_count = kept.len();
+    kept.extend(excerpt);
+    kept.reverse();
     kept.push(summary_message(summary));
     (kept, kept_count)
 }

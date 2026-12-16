@@ -5,22 +5,27 @@
 //! keel sent. Numbers are small and exact; the trigger rule is checked on both
 //! sides of the boundary.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 
 use keel_core::{
-    COMPACTION_PROMPT, CompactionReason, DEFAULT_SYSTEM_PROMPT, SUMMARY_PREFIX, Session,
-    SessionLog, SessionMeta, WORKING_MEMORY_HEADER, WorkingMemory, compacted_view_with_budget,
-    estimate_message_tokens, estimate_request_input_tokens, store, summary_message,
+    COMPACTION_PROMPT, CompactionReason, DEFAULT_SYSTEM_PROMPT, Harness, RunEvent, RunOutcome,
+    RunStop, SUMMARY_PREFIX, Session, SessionLog, SessionMeta, WORKING_MEMORY_HEADER,
+    WorkingMemory, compacted_view_with_budget, estimate_message_tokens,
+    estimate_request_input_tokens, store, summary_message,
 };
 use keel_llm_protocol::anthropic_messages::AnthropicMessages;
 use keel_llm_protocol::openai_chat::OpenAiChat;
-use keel_llm_route::{Auth, Client, EnvResolver, Framing, Route};
+use keel_llm_protocol::{EncodedRequest, Protocol, StreamDecoder};
+use keel_llm_route::{Auth, Client, EnvResolver, Framing, RetryPolicy, Route};
 use keel_llm_types::{
-    CacheBreakpoint, CacheObject, CachePolicy, CacheTtl, Compat, ErrorKind, Message, Part,
-    ProtocolId, RepairNote, Source, ToolSpec,
+    CacheBreakpoint, CacheObject, CachePolicy, CacheTtl, Compat, ErrorKind, LlmError, LlmEvent,
+    Message, Part, ProtocolId, RepairNote, Request, Source, ToolSpec,
 };
 use keel_testkit::{Chunk, FauxProvider, RecordedRequest, Turn};
+use keel_tools::{ToolRegistry, Workspace};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 fn route(endpoint: String, context_window: u32, max_output_tokens: u32) -> Route {
     Route {
@@ -399,6 +404,297 @@ async fn a_context_overflow_compacts_once_and_retries() {
     assert_eq!(stats.after_messages, 2);
 }
 
+/// Test-only observation of either a pre-stream retry failure or a real
+/// OpenAI Chat decoder consuming the usage event in a suspended summary.
+struct StopProbe {
+    inner: Arc<dyn Protocol>,
+    pending: Arc<Notify>,
+    force_backoff: bool,
+}
+
+impl Protocol for StopProbe {
+    fn id(&self) -> ProtocolId {
+        self.inner.id()
+    }
+
+    fn compat(&self) -> Compat {
+        self.inner.compat()
+    }
+
+    fn encode(&self, request: &Request) -> Result<EncodedRequest, LlmError> {
+        if self.force_backoff
+            && request
+                .messages
+                .last()
+                .is_some_and(|last| last.text() == COMPACTION_PROMPT)
+        {
+            self.pending.notify_one();
+            return Err(LlmError::new(
+                ErrorKind::ServerError,
+                "scripted pre-stream failure",
+            ));
+        }
+        self.inner.encode(request)
+    }
+
+    fn decoder(&self) -> Box<dyn StreamDecoder> {
+        Box::new(UsageProbe {
+            inner: self.inner.decoder(),
+            pending: self.pending.clone(),
+        })
+    }
+}
+
+struct UsageProbe {
+    inner: Box<dyn StreamDecoder>,
+    pending: Arc<Notify>,
+}
+
+impl StreamDecoder for UsageProbe {
+    fn frame(&mut self, data: &str) -> Result<Vec<LlmEvent>, LlmError> {
+        let events = self.inner.frame(data)?;
+        if events
+            .iter()
+            .any(|event| matches!(event, LlmEvent::Usage(usage) if usage.input_tokens == 73))
+        {
+            self.pending.notify_one();
+        }
+        Ok(events)
+    }
+
+    fn finish(&mut self) -> Result<Vec<LlmEvent>, LlmError> {
+        self.inner.finish()
+    }
+}
+
+async fn stop_at_compaction_boundary(
+    mut session: Session,
+    ready: impl Future<Output = ()>,
+    pending_input_was_committed: bool,
+) -> RunOutcome {
+    let directory = tempfile::tempdir().unwrap();
+    let meta = SessionMeta::new("stop-summary", "test", "gpt-4.1", "openai-chat");
+    let log = Arc::new(SessionLog::create(directory.path(), &meta).unwrap());
+    session.set_sink(log.clone());
+    session
+        .step(Some("Keep this harmless note."))
+        .await
+        .unwrap();
+    let before = std::fs::read(log.path()).unwrap();
+    let history_before = session.history().to_vec();
+    let cancel = CancellationToken::new();
+    let mut harness = Harness::new(
+        session,
+        Arc::new(ToolRegistry::new()),
+        Workspace::open(directory.path()).unwrap(),
+    )
+    .with_cancellation(cancel.clone());
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            harness.run("An unfinished follow-up.", |event| {
+                assert!(!matches!(
+                    event,
+                    RunEvent::Compacted { .. } | RunEvent::Retrying { .. }
+                ));
+            }),
+            async {
+                ready.await;
+                cancel.cancel();
+            }
+        )
+    })
+    .await
+    .expect("Stop returns while compaction is still blocked");
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.stop, RunStop::Cancelled);
+    let (_, _, saved, memory) = SessionLog::open_with_state(directory.path(), &meta.id).unwrap();
+    assert_eq!(saved.as_slice(), harness.session().history());
+    assert!(memory.is_none(), "there is no replacement checkpoint");
+    assert!(saved.starts_with(&history_before));
+    let after = std::fs::read(log.path()).unwrap();
+    if pending_input_was_committed {
+        assert!(after.starts_with(&before));
+        assert_eq!(saved.len(), history_before.len() + 2);
+        assert_eq!(
+            saved[history_before.len()].text(),
+            "An unfinished follow-up."
+        );
+        assert!(
+            saved.last().unwrap().error.is_some(),
+            "record the earlier primary overflow"
+        );
+    } else {
+        assert_eq!(after, before, "the pending turn was never committed");
+    }
+    outcome
+}
+
+#[tokio::test]
+async fn stop_prevents_checkpoint_before_summary_headers() {
+    let (summary, _release_headers) = text_turn("unused handoff").with_gated_headers();
+    let provider = FauxProvider::start(vec![text_turn("noted"), overflow_turn(), summary]).await;
+    let session = build_session(&provider, 10_000, 1_000);
+    stop_at_compaction_boundary(session, provider.wait_for_requests(3), false).await;
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 3, "no primary overflow replay");
+    assert_eq!(summary_requests(&requests).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_prevents_checkpoint_mid_summary_body() {
+    let (ending, _release_body) = Chunk::gated("data: [DONE]\n\n");
+    let partial = Chunk::text(
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":73,\"completion_tokens\":5}}\n\n",
+    );
+    let provider = FauxProvider::start(vec![
+        text_turn("noted"),
+        openai_mid_stream_overflow_turn("partial primary"),
+        Turn::sse([partial, ending]),
+    ])
+    .await;
+    let mut session = build_session(&provider, 10_000, 1_000);
+    let pending = Arc::new(Notify::new());
+    session.route.protocol = Arc::new(StopProbe {
+        inner: session.route.protocol.clone(),
+        pending: pending.clone(),
+        force_backoff: false,
+    });
+    let outcome = stop_at_compaction_boundary(session, pending.notified(), true).await;
+    assert_eq!(outcome.compaction_usage.input_tokens, 73);
+    assert_eq!(outcome.compaction_usage.output_tokens, 5);
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 3, "no primary overflow replay");
+    assert_eq!(summary_requests(&requests).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_prevents_checkpoint_during_summary_retry_backoff() {
+    let provider = FauxProvider::start(vec![text_turn_with_usage("noted", 9_000, 100)]).await;
+    let mut session = build_session(&provider, 10_000, 1_000).with_retry(RetryPolicy {
+        max_attempts: 2,
+        base_delay: Duration::from_secs(60),
+        max_delay: Duration::from_secs(60),
+    });
+    let pending = Arc::new(Notify::new());
+    session.route.protocol = Arc::new(StopProbe {
+        inner: session.route.protocol.clone(),
+        pending: pending.clone(),
+        force_backoff: true,
+    });
+    // The failure and notification are synchronous; the other branch cannot
+    // stop the turn until the retry future has yielded to its backoff sleep.
+    stop_at_compaction_boundary(session, pending.notified(), false).await;
+    assert_eq!(
+        provider.request_count().await,
+        1,
+        "no rescheduled primary request"
+    );
+}
+
+fn quick_budget() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(4),
+    }
+}
+
+#[tokio::test]
+async fn overflow_replay_uses_primary_budget_but_its_summary_is_independent() {
+    let provider = FauxProvider::start(vec![
+        text_turn("one"),
+        openai_mid_stream_overflow_turn("partial"),
+        Turn::text(503, "summary temporarily unavailable"),
+        text_turn("handoff"),
+        Turn::text(503, "primary temporarily unavailable"),
+        text_turn("complete"),
+    ])
+    .await;
+    let mut session = build_session(&provider, 10_000, 1_000).with_retry(quick_budget());
+    session.step(Some("first")).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(
+        session,
+        Arc::new(ToolRegistry::new()),
+        Workspace::open(root.path()).unwrap(),
+    );
+    let mut retries = Vec::new();
+    let outcome = harness
+        .run("second", |event| {
+            if let RunEvent::Retrying {
+                attempt,
+                after,
+                error,
+            } = event
+            {
+                retries.push((attempt, after, error.split_once(':').unwrap().0.to_owned()));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.text(), "complete");
+    assert_eq!(
+        retries,
+        [
+            (1, Duration::ZERO, "context_overflow".to_owned()),
+            (2, Duration::from_millis(2), "server_error".to_owned()),
+        ]
+    );
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 6);
+    assert_eq!(
+        summary_requests(&requests).len(),
+        2,
+        "only the side request participates in its own retry"
+    );
+    let texts = message_texts(&body(&requests[5]));
+    assert_eq!(
+        texts.iter().filter(|message| *message == "second").count(),
+        1
+    );
+    assert!(!texts.iter().any(|message| message == "partial"));
+}
+
+#[tokio::test]
+async fn exhausted_primary_budget_does_not_start_overflow_compaction() {
+    let provider = FauxProvider::start(vec![
+        text_turn("one"),
+        Turn::text(503, "busy"),
+        Turn::text(503, "busy"),
+        overflow_turn(),
+    ])
+    .await;
+    let mut session = build_session(&provider, 10_000, 1_000).with_retry(quick_budget());
+    session.step(Some("first")).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(
+        session,
+        Arc::new(ToolRegistry::new()),
+        Workspace::open(root.path()).unwrap(),
+    );
+    let mut retries = Vec::new();
+    let error = harness
+        .run("second", |event| {
+            if let RunEvent::Retrying { attempt, .. } = event {
+                retries.push(attempt);
+            }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ContextOverflow);
+    assert_eq!(
+        error.status,
+        Some(400),
+        "report the provider's actual error"
+    );
+    assert_eq!(retries, [1, 2]);
+    let requests = provider.requests().await;
+    assert_eq!(requests.len(), 4);
+    assert!(summary_requests(&requests).is_empty());
+}
+
 #[tokio::test]
 async fn a_second_context_overflow_is_a_normal_failure() {
     let provider = FauxProvider::start(vec![
@@ -668,6 +964,72 @@ async fn a_truncated_summary_fails_clearly() {
         (120, 30),
         "the paid summary request is reported even though compaction failed"
     );
+}
+
+#[tokio::test]
+async fn an_incomplete_summary_cannot_checkpoint_plausible_text() {
+    for (name, delta, finish, diagnosis) in [
+        (
+            "refused",
+            json!({"refusal": "A provider refusal is not a handoff."}),
+            "stop",
+            "refused to summarize",
+        ),
+        (
+            "filtered",
+            json!({"content": "A plausible but filtered handoff."}),
+            "content_filter",
+            "filtered the summary",
+        ),
+        (
+            "aborted",
+            json!({"content": "An incomplete handoff."}),
+            "cancelled",
+            "stopped before the summary completed",
+        ),
+        (
+            "tool-use",
+            json!({
+                "content": "A plausible handoff with an unexpected tool request.",
+                "tool_calls": [{"index": 0, "id": "fixture", "type": "function", "function": {
+                    "name": "observe_fixture", "arguments": "{}"
+                }}]
+            }),
+            "tool_calls",
+            "summary response requested tools",
+        ),
+    ] {
+        let response = json!({
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+        });
+        let provider = FauxProvider::start(vec![
+            text_turn_with_usage("first answer", 9_500, 100),
+            Turn::sse([Chunk::text(format!("data: {response}\n\ndata: [DONE]\n\n"))]),
+        ])
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let meta = SessionMeta::new(name, "test", "gpt-4.1", "openai-chat");
+        let log = Arc::new(SessionLog::create(directory.path(), &meta).unwrap());
+        let mut session = build_session(&provider, 10_000, 1_000).with_sink(log.clone());
+        session.step(Some("first request")).await.unwrap();
+        let before = std::fs::read(log.path()).unwrap();
+        let error = session.step(Some("second request")).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest, "{name}: {error}");
+        assert!(error.message.contains(diagnosis), "{name}: {error}");
+        assert_eq!(session.history().len(), 2, "{name}");
+        assert_eq!(std::fs::read(log.path()).unwrap(), before, "{name}");
+        assert!(session.take_compaction().is_none(), "{name}");
+        let usage = session.take_compaction_usage();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (120, 30),
+            "{name}"
+        );
+        let requests = provider.requests().await;
+        assert_eq!(requests.len(), 2, "{name}: no primary continuation");
+        assert_eq!(summary_requests(&requests).len(), 1, "{name}");
+    }
 }
 
 #[tokio::test]

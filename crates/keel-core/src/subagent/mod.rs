@@ -1017,11 +1017,17 @@ impl SubagentRuntime {
             Ok(outcome) => {
                 let child_usage = outcome.usage + outcome.compaction_usage;
                 self.add_usage(child_usage);
-                let text = outcome.text();
-                let err_flag = matches!(
-                    outcome.stop,
-                    RunStop::Failed | RunStop::Cancelled | RunStop::TaskTimeout
-                );
+                let mut text = outcome.text();
+                if let Some(detail) = outcome.stop_detail {
+                    text = if text.is_empty() {
+                        detail
+                    } else {
+                        format!("{detail}\n\n{text}")
+                    };
+                }
+                // A partial report can inform the parent, but a child cut is
+                // not a successful delegated operation.
+                let err_flag = outcome.stop.is_harness_cut();
                 (outcome.stop, outcome.turns, child_usage, text, err_flag)
             }
             Err(error) => {

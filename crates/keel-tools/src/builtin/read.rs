@@ -60,6 +60,10 @@ impl Tool for ReadTool {
         true
     }
 
+    fn bounded_read_compatible(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             match read(arguments, context).await {

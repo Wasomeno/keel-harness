@@ -99,6 +99,11 @@ pub struct ImageAttachment {
 pub struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
+    /// The tool may have committed a side effect without a reliable result.
+    /// Never infer this bit from server-provided text. See `unknown_effect`.
+    pub effect_unknown: bool,
+    /// Optional app-facing evidence. Never added to model tool-result text.
+    pub observed_file_change: Option<crate::ObservedFileChange>,
     /// Images the run loop sends after the tool result, in order. Empty for
     /// text-only tools.
     pub images: Vec<ImageAttachment>,
@@ -108,8 +113,7 @@ impl ToolOutcome {
     pub fn ok(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            is_error: false,
-            images: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -117,7 +121,20 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: true,
-            images: Vec::new(),
+            ..Self::default()
+        }
+    }
+
+    /// A lost reply is neither success nor proof that nothing happened.
+    /// Keep the warning in text too, so ordinary tool-result logs retain it.
+    pub fn unknown_effect(detail: impl std::fmt::Display) -> Self {
+        Self {
+            text: format!(
+                "Effect unknown. Do not repeat this operation; verify its state first. {detail}"
+            ),
+            is_error: true,
+            effect_unknown: true,
+            ..Self::default()
         }
     }
 
@@ -177,6 +194,19 @@ pub trait Tool: Send + Sync {
     /// (fail-closed) so mutating or external tools do not opt in by accident.
     fn read_only(&self) -> bool {
         false
+    }
+
+    /// Opts a known native glob/read into the coordinator's stricter backend.
+    /// Different tools with the same name cannot be substituted silently.
+    fn bounded_read_compatible(&self) -> bool {
+        false
+    }
+
+    /// Arguments used to recognize an exact replay after an uncertain result.
+    /// Wrappers may strip presentation-only metadata they also strip before
+    /// execution. Never omit fields that can change the operation.
+    fn effect_arguments(&self, arguments: Value) -> Value {
+        arguments
     }
 
     /// Whether the tool is advertised and executable in plan mode. Defaults to

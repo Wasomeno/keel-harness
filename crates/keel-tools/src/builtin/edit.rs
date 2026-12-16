@@ -54,14 +54,14 @@ impl Tool for EditTool {
     fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             match edit(arguments, context).await {
-                Ok(text) => ToolOutcome::ok(text),
+                Ok(outcome) => outcome,
                 Err(error) => error.into_outcome(),
             }
         })
     }
 }
 
-async fn edit(arguments: Value, context: &ToolContext) -> Result<String, ToolError> {
+async fn edit(arguments: Value, context: &ToolContext) -> Result<ToolOutcome, ToolError> {
     let arguments: EditArguments = parse_arguments(arguments)?;
     if arguments.old_string.is_empty() {
         return Err(ToolError::InvalidArguments(format!(
@@ -77,7 +77,7 @@ async fn edit(arguments: Value, context: &ToolContext) -> Result<String, ToolErr
     let mut new_string = arguments.new_string;
     let replace_all = arguments.replace_all;
     let edit_name = name.clone();
-    let occurrences = tokio::task::spawn_blocking(move || {
+    let (occurrences, observed_file_change) = tokio::task::spawn_blocking(move || {
         let mut file = workspace.open_for_edit(&requested)?;
         let metadata = file.metadata().map_err(|error| {
             ToolError::Io(format!(
@@ -134,7 +134,24 @@ async fn edit(arguments: Value, context: &ToolContext) -> Result<String, ToolErr
         };
 
         workspace.edit_file(&requested, updated.as_bytes())?;
-        Ok::<_, ToolError>(occurrences)
+        let change =
+            crate::artifact::observe_change(&workspace, &requested, Some(&content), &updated).map(
+                |mut change| {
+                    if occurrences == 1
+                        && old_string.len() + new_string.len() <= crate::artifact::PREVIEW_BYTES
+                        && old_string.lines().count() <= 1
+                        && new_string.lines().count() <= 1
+                    {
+                        // The matched old string and normalized replacement are an
+                        // exact slice of the independently verified before and after.
+                        // Don't add adjacent text on the same line to the receipt.
+                        change.before = Some(old_string);
+                        change.after = new_string;
+                    }
+                    change
+                },
+            );
+        Ok::<_, ToolError>((occurrences, change))
     })
     .await
     .map_err(|error| {
@@ -143,5 +160,8 @@ async fn edit(arguments: Value, context: &ToolContext) -> Result<String, ToolErr
         ))
     })??;
 
-    Ok(format!("replaced {occurrences} occurrence(s) in {name}"))
+    Ok(ToolOutcome {
+        observed_file_change,
+        ..ToolOutcome::ok(format!("replaced {occurrences} occurrence(s) in {name}"))
+    })
 }

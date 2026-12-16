@@ -1,7 +1,11 @@
-use std::io::Read;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::builtin::line_numbers::strip_numbered_block;
 use crate::tool::{
@@ -49,26 +53,27 @@ impl Tool for ApplyPatchTool {
     }
 
     fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
-        Box::pin(async move {
-            match apply_patch(arguments, context).await {
-                Ok(text) => ToolOutcome::ok(text),
-                Err(error) => error.into_outcome(),
-            }
-        })
+        Box::pin(apply_patch(arguments, context))
     }
 }
 
-async fn apply_patch(arguments: Value, context: &ToolContext) -> Result<String, ToolError> {
-    let arguments: ApplyPatchArguments = parse_arguments(arguments)?;
-    let patch = parse_patch(&arguments.patch)?;
+async fn apply_patch(arguments: Value, context: &ToolContext) -> ToolOutcome {
+    let patch = match parse_arguments::<ApplyPatchArguments>(arguments)
+        .and_then(|arguments| parse_patch(&arguments.patch))
+    {
+        Ok(patch) => patch,
+        Err(error) => return error.into_outcome(),
+    };
     let workspace = context.workspace.clone();
-    tokio::task::spawn_blocking(move || apply(&workspace, &patch))
-        .await
-        .map_err(|error| {
-            ToolError::Io(format!(
-                "could not apply the patch: the blocking applier failed: {error}"
-            ))
-        })?
+    let cancel = context.cancel.clone();
+    match tokio::task::spawn_blocking(move || apply(&workspace, &patch, &cancel, write_file)).await
+    {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_cancelled() => ToolOutcome::error("Patch did not start."),
+        Err(error) => ToolOutcome::unknown_effect(format_args!(
+            "The blocking patch worker failed before it could verify the final state: {error}"
+        )),
+    }
 }
 
 #[derive(Debug)]
@@ -475,20 +480,40 @@ struct PreparedFile {
     path: String,
     before: Option<Vec<u8>>,
     after: Vec<u8>,
+    missing_parents: Vec<String>,
     hunks: usize,
     added: usize,
     removed: usize,
     created: bool,
 }
 
-fn apply(workspace: &Workspace, patch: &Patch) -> Result<String, ToolError> {
-    let mut prepared: Vec<PreparedFile> = Vec::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePhase {
+    Apply,
+    Restore,
+}
+
+fn write_file(
+    workspace: &Workspace,
+    file: &PreparedFile,
+    phase: WritePhase,
+) -> Result<(), ToolError> {
+    match phase {
+        WritePhase::Apply if file.created => workspace.write_file(&file.path, &file.after),
+        WritePhase::Apply => workspace.edit_file(&file.path, &file.after),
+        WritePhase::Restore => match &file.before {
+            Some(before) => workspace.edit_file(&file.path, before),
+            None => workspace.remove_file(&file.path),
+        },
+    }
+}
+
+fn prepare(workspace: &Workspace, patch: &Patch) -> Result<Vec<PreparedFile>, ToolError> {
+    let mut prepared = Vec::new();
+    let mut paths = BTreeSet::new();
     for file in &patch.files {
         let prepared_file = prepare_file(workspace, file)?;
-        if prepared
-            .iter()
-            .any(|existing| existing.path == prepared_file.path)
-        {
+        if !paths.insert(workspace.display_path(&prepared_file.path)) {
             return Err(ToolError::Message(format!(
                 "`{}` appears in more than one file section; combine its changes into one section",
                 prepared_file.path
@@ -496,24 +521,223 @@ fn apply(workspace: &Workspace, patch: &Patch) -> Result<String, ToolError> {
         }
         prepared.push(prepared_file);
     }
+    Ok(prepared)
+}
 
-    let mut written: Vec<&PreparedFile> = Vec::new();
+fn apply(
+    workspace: &Workspace,
+    patch: &Patch,
+    cancel: &CancellationToken,
+    mut write: impl FnMut(&Workspace, &PreparedFile, WritePhase) -> Result<(), ToolError>,
+) -> ToolOutcome {
+    let prepared = match prepare(workspace, patch) {
+        Ok(prepared) => prepared,
+        Err(error) => return error.into_outcome(),
+    };
+    let mut attempted = Vec::new();
+    let mut written = Vec::new();
     for file in &prepared {
-        let result = if file.created {
-            workspace.write_file(&file.path, &file.after)
-        } else {
-            workspace.edit_file(&file.path, &file.after)
+        let check = || {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            verify_target(workspace, file, file.before.as_deref(), "before writing")
         };
-        if let Err(error) = result {
-            rollback(workspace, &written);
-            return Err(ToolError::Io(format!(
-                "{error}; the patch was not applied: files written before the failure were restored best-effort"
-            )));
+        if let Err(error) = check() {
+            return recover(workspace, &attempted, &written, error, &mut write);
+        }
+        if file.before.as_deref() == Some(file.after.as_slice()) {
+            continue;
+        }
+        // Verification itself may take time on a large file. Do not start
+        // a write after Stop arrived during that read.
+        if cancel.is_cancelled() {
+            return recover(
+                workspace,
+                &attempted,
+                &written,
+                ToolError::Cancelled,
+                &mut write,
+            );
+        }
+        attempted.push(file);
+        if let Err(error) = write(workspace, file, WritePhase::Apply) {
+            // An errored write is not permission to overwrite the current
+            // path. Verify it below, but only roll back acknowledged writes.
+            return recover(workspace, &attempted, &written, error, &mut write);
         }
         written.push(file);
     }
 
-    Ok(summary(&prepared))
+    for file in &prepared {
+        if let Err(error) = verify_target(workspace, file, Some(&file.after), "after writing") {
+            return recover(workspace, &attempted, &written, error, &mut write);
+        }
+    }
+    let mut outcome = ToolOutcome::ok(summary(&prepared));
+    if let [file] = prepared.as_slice() {
+        // Preparation validated the input as text and built the output from
+        // it. Verify again within the artifact helper's stricter UI bounds.
+        let before = file
+            .before
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+        if let Ok(after) = std::str::from_utf8(&file.after) {
+            outcome.observed_file_change =
+                crate::artifact::observe_change(workspace, &file.path, before, after);
+        }
+    }
+    outcome
+}
+
+fn recover(
+    workspace: &Workspace,
+    attempted: &[&PreparedFile],
+    written: &[&PreparedFile],
+    error: ToolError,
+    write: &mut impl FnMut(&Workspace, &PreparedFile, WritePhase) -> Result<(), ToolError>,
+) -> ToolOutcome {
+    if attempted.is_empty() {
+        return ToolOutcome::error(format!("Patch did not begin writing. {error}"));
+    }
+
+    let mut restoration_error = None;
+    for file in written.iter().rev() {
+        // Compare the postimage immediately before restoration. A different
+        // or unreadable file may belong to another writer; leave it alone.
+        if target_matches(workspace, &file.path, Some(&file.after)).is_ok_and(|matches| matches)
+            && let Err(error) = write(workspace, file, WritePhase::Restore)
+        {
+            restoration_error.get_or_insert(error);
+        }
+    }
+
+    let mut unsettled = BTreeSet::new();
+    for file in attempted {
+        if !target_matches(workspace, &file.path, file.before.as_deref())
+            .is_ok_and(|matches| matches)
+        {
+            unsettled.insert(file.path.as_str());
+        }
+        for parent in &file.missing_parents {
+            // Never remove a directory: someone else may be using it. Report
+            // even empty parent directories left by a failed creation.
+            if !matches!(
+                workspace.resolve_existing(parent),
+                Err(ToolError::NotFound { .. })
+            ) {
+                unsettled.insert(parent.as_str());
+            }
+        }
+    }
+    if unsettled.is_empty() {
+        return ToolOutcome::error(format!(
+            "Patch did not complete. Verified that all attempted target files match their original contents or absence. {error}"
+        ));
+    }
+
+    let paths = unsettled
+        .iter()
+        .take(6)
+        .map(|path| format!("`{}`", preview(path)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if unsettled.len() > 6 {
+        format!(" and {} more", unsettled.len() - 6)
+    } else {
+        String::new()
+    };
+    let restoration =
+        restoration_error.map_or_else(String::new, |error| format!(" Restoration error: {error}"));
+    ToolOutcome::unknown_effect(format_args!(
+        "Patch did not complete. These paths still differ from the starting state or could not be verified: {paths}{more}. Original failure: {error}{restoration}"
+    ))
+}
+
+fn verify_target(
+    workspace: &Workspace,
+    file: &PreparedFile,
+    expected: Option<&[u8]>,
+    when: &str,
+) -> Result<(), ToolError> {
+    if target_matches(workspace, &file.path, expected)? {
+        return Ok(());
+    }
+    Err(ToolError::Message(format!(
+        "`{}` did not match the expected contents or presence {when}. Read it again before making another patch.",
+        file.path
+    )))
+}
+
+fn target_matches(
+    workspace: &Workspace,
+    path: &str,
+    expected: Option<&[u8]>,
+) -> Result<bool, ToolError> {
+    let mut file = match workspace.open_patch_target(path) {
+        Ok(file) => BufReader::new(file),
+        Err(ToolError::NotFound { .. }) => return Ok(expected.is_none()),
+        Err(error) => return Err(error),
+    };
+    let Some(mut expected) = expected else {
+        return Ok(false);
+    };
+    check_regular_file(file.get_ref(), path)?;
+    loop {
+        let chunk = file
+            .fill_buf()
+            .map_err(|error| patch_read_error(path, error))?;
+        if chunk.is_empty() {
+            return Ok(expected.is_empty());
+        }
+        let Some(remaining) = expected.strip_prefix(chunk) else {
+            return Ok(false);
+        };
+        let len = chunk.len();
+        file.consume(len);
+        expected = remaining;
+    }
+}
+
+fn patch_read_error(path: &str, error: std::io::Error) -> ToolError {
+    ToolError::Io(format!(
+        "could not read `{path}` to apply the patch: {error}; apply_patch needs UTF-8 text"
+    ))
+}
+
+fn check_regular_file(file: &File, path: &str) -> Result<(), ToolError> {
+    let metadata = file.metadata().map_err(|error| {
+        ToolError::Io(format!(
+            "could not inspect `{path}` to apply the patch: {error}"
+        ))
+    })?;
+    if metadata.is_dir() {
+        return Err(ToolError::Message(format!(
+            "`{path}` is a directory; patch a file inside it"
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(ToolError::Message(format!(
+            "`{path}` is not a regular file; patch a regular file instead"
+        )));
+    }
+    Ok(())
+}
+
+fn missing_parents(workspace: &Workspace, target: &str) -> Result<Vec<String>, ToolError> {
+    let normalized = workspace.display_path(target);
+    let mut missing = Vec::new();
+    let mut parent = Path::new(&normalized).parent();
+    while let Some(path) = parent.filter(|path| !path.as_os_str().is_empty()) {
+        let requested = path.to_string_lossy();
+        match workspace.resolve_dir(Some(&requested)) {
+            Ok(_) => break,
+            Err(ToolError::NotFound { .. }) => missing.push(requested.into_owned()),
+            Err(error) => return Err(error),
+        }
+        parent = path.parent();
+    }
+    Ok(missing)
 }
 
 fn prepare_file(workspace: &Workspace, file: &FilePatch) -> Result<PreparedFile, ToolError> {
@@ -538,41 +762,40 @@ fn prepare_file(workspace: &Workspace, file: &FilePatch) -> Result<PreparedFile,
     };
     workspace.validate_path(&target)?;
 
-    let (before, content) = if old_is_null {
-        match workspace.open_existing(&target) {
+    let before = if old_is_null {
+        match workspace.open_patch_target(&target) {
             Ok(_) => {
                 return Err(ToolError::Message(format!(
                     "`{target}` already exists; a new-file section needs `--- /dev/null` and a path that does not exist"
                 )));
             }
-            Err(ToolError::NotFound { .. }) => (None, String::new()),
+            Err(ToolError::NotFound { .. }) => None,
             Err(error) => return Err(error),
         }
     } else {
-        let mut handle = workspace.open_existing(&target)?;
-        let metadata = handle.metadata().map_err(|error| {
-            ToolError::Io(format!(
-                "could not inspect `{target}` to apply the patch: {error}; check that it is a regular file"
-            ))
-        })?;
-        if metadata.is_dir() {
-            return Err(ToolError::Message(format!(
-                "`{target}` is a directory; patch a file inside it"
-            )));
-        }
+        let mut handle = workspace.open_patch_target(&target)?;
+        check_regular_file(&handle, &target)?;
         let mut text = String::new();
-        handle.read_to_string(&mut text).map_err(|error| {
-            ToolError::Io(format!(
-                "could not read `{target}` to apply the patch: {error}; apply_patch needs UTF-8 text"
-            ))
-        })?;
-        (Some(text.clone().into_bytes()), text)
+        handle
+            .read_to_string(&mut text)
+            .map_err(|error| patch_read_error(&target, error))?;
+        Some(text)
     };
 
-    let (after, added, removed) = apply_hunks(&target, &content, file, old_is_null)?;
+    let (after, added, removed) = apply_hunks(
+        &target,
+        before.as_deref().unwrap_or_default(),
+        file,
+        old_is_null,
+    )?;
     Ok(PreparedFile {
+        missing_parents: if old_is_null {
+            missing_parents(workspace, &target)?
+        } else {
+            Vec::new()
+        },
         path: target,
-        before,
+        before: before.map(String::into_bytes),
         after: after.into_bytes(),
         hunks: file.hunks.len(),
         added,
@@ -935,22 +1158,226 @@ fn plural(count: usize, word: &str) -> String {
     }
 }
 
-fn rollback(workspace: &Workspace, written: &[&PreparedFile]) {
-    for file in written.iter().rev() {
-        match &file.before {
-            Some(before) => {
-                let _ = workspace.edit_file(&file.path, before);
-            }
-            None => {
-                let _ = workspace.remove_file(&file.path);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TWO_FILES: &str = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n\
+                            --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+B\n";
+
+    fn fixture() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"b\n").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        (dir, workspace)
+    }
+
+    fn fault() -> ToolError {
+        ToolError::Io("synthetic patch I/O failure".into())
+    }
+
+    #[test]
+    fn patch_io_failure_before_commit_verifies_prior_writes_were_restored() {
+        let (dir, workspace) = fixture();
+        let mut attempted = 0;
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &CancellationToken::new(),
+            |workspace, file, phase| {
+                if phase == WritePhase::Apply {
+                    attempted += 1;
+                    if file.path == "b.txt" {
+                        return Err(fault());
+                    }
+                }
+                write_file(workspace, file, phase)
+            },
+        );
+        assert_eq!(attempted, 2);
+        assert!(
+            outcome.is_error && !outcome.effect_unknown,
+            "{}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("Verified"), "{}", outcome.text);
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"a\n");
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"b\n");
+    }
+
+    #[test]
+    fn patch_failed_restoration_is_unknown_and_exposes_the_remaining_target() {
+        let (dir, workspace) = fixture();
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &CancellationToken::new(),
+            |workspace, file, phase| {
+                if file.path == "b.txt" || phase == WritePhase::Restore {
+                    return Err(fault());
+                }
+                write_file(workspace, file, phase)
+            },
+        );
+        assert!(
+            outcome.is_error && outcome.effect_unknown,
+            "{}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("`a.txt`"), "{}", outcome.text);
+        assert!(!outcome.text.contains("Verified"), "{}", outcome.text);
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"A\n");
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"b\n");
+    }
+
+    #[test]
+    fn patch_write_with_unconfirmed_commit_is_not_rolled_back_blindly() {
+        let (dir, workspace) = fixture();
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &CancellationToken::new(),
+            |workspace, file, phase| {
+                write_file(workspace, file, phase)?;
+                if file.path == "b.txt" && phase == WritePhase::Apply {
+                    return Err(fault());
+                }
+                Ok(())
+            },
+        );
+        assert!(outcome.effect_unknown, "{}", outcome.text);
+        assert!(outcome.text.contains("`b.txt`"), "{}", outcome.text);
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"a\n");
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"B\n");
+    }
+
+    #[test]
+    fn patch_detects_drift_instead_of_overwriting_it_during_recovery() {
+        let (dir, workspace) = fixture();
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &CancellationToken::new(),
+            |workspace, file, phase| {
+                assert!(
+                    phase != WritePhase::Restore,
+                    "do not overwrite newer contents"
+                );
+                write_file(workspace, file, phase)?;
+                if file.path == "b.txt" {
+                    workspace.edit_file("a.txt", b"another change\n")?;
+                    return Err(fault());
+                }
+                Ok(())
+            },
+        );
+        assert!(outcome.effect_unknown, "{}", outcome.text);
+        assert_eq!(
+            std::fs::read(dir.path().join("a.txt")).unwrap(),
+            b"another change\n"
+        );
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"B\n");
+    }
+
+    #[test]
+    fn patch_does_not_report_success_if_written_bytes_do_not_match() {
+        let (dir, workspace) = fixture();
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &CancellationToken::new(),
+            |workspace, file, phase| {
+                if file.path == "b.txt" && phase == WritePhase::Apply {
+                    return workspace.edit_file("b.txt", b"different\n");
+                }
+                write_file(workspace, file, phase)
+            },
+        );
+        assert!(outcome.effect_unknown, "{}", outcome.text);
+        assert!(outcome.text.contains("after writing"), "{}", outcome.text);
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"a\n");
+        assert_eq!(
+            std::fs::read(dir.path().join("b.txt")).unwrap(),
+            b"different\n"
+        );
+    }
+
+    #[test]
+    fn patch_reports_residual_parent_directories_after_verified_file_removal() {
+        let (dir, workspace) = fixture();
+        let patch = "--- /dev/null\n+++ b/nested/leaf/new.txt\n@@ -0,0 +1 @@\n+created\n\
+                     --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+B\n";
+        let outcome = apply(
+            &workspace,
+            &parse_patch(patch).unwrap(),
+            &CancellationToken::new(),
+            |workspace, file, phase| {
+                if file.path == "b.txt" && phase == WritePhase::Apply {
+                    return Err(fault());
+                }
+                write_file(workspace, file, phase)
+            },
+        );
+        assert!(outcome.effect_unknown, "{}", outcome.text);
+        assert!(outcome.text.contains("`nested/leaf`"), "{}", outcome.text);
+        assert!(!dir.path().join("nested/leaf/new.txt").exists());
+        assert!(dir.path().join("nested/leaf").is_dir());
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"b\n");
+    }
+
+    #[test]
+    fn patch_stop_between_files_does_not_start_the_next_write() {
+        let (dir, workspace) = fixture();
+        let cancel = CancellationToken::new();
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &cancel,
+            |workspace, file, phase| {
+                assert_eq!(file.path, "a.txt");
+                write_file(workspace, file, phase)?;
+                cancel.cancel();
+                Ok(())
+            },
+        );
+        assert!(
+            outcome.is_error && !outcome.effect_unknown,
+            "{}",
+            outcome.text
+        );
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"a\n");
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"b\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_only_attaches_a_verified_single_file_preview() {
+        let (dir, workspace) = fixture();
+        let workspace = workspace.with_observed_diffs();
+        let cancel = CancellationToken::new();
+        let one = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n";
+        let outcome = apply(&workspace, &parse_patch(one).unwrap(), &cancel, write_file);
+        let evidence = outcome
+            .observed_file_change
+            .expect("verified single-file patch");
+        assert_eq!(evidence.path, "a.txt");
+        assert_eq!(evidence.before.as_deref(), Some("a\n"));
+        assert_eq!(
+            evidence.after.as_bytes(),
+            std::fs::read(dir.path().join("a.txt")).unwrap()
+        );
+
+        std::fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+        let outcome = apply(
+            &workspace,
+            &parse_patch(TWO_FILES).unwrap(),
+            &cancel,
+            write_file,
+        );
+        assert!(!outcome.is_error, "{}", outcome.text);
+        assert!(outcome.observed_file_change.is_none());
+    }
 
     const DJANGO_OVERCOUNT: &str = include_str!(
         "../../tests/fixtures/apply_patch_swebench/django__django-10914--call_1f0410dccf9e4e98a06ae3e1.patch"

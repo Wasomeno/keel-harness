@@ -68,6 +68,8 @@ no HTTP concern reaches the types crate.
 
 ## Try it
 
+Keel requires Rust 1.89 or newer for standard-library session log locking.
+
 ```sh
 cargo test --workspace
 
@@ -145,6 +147,10 @@ In code mode, the model calls `script` with bounded synchronous JavaScript
 `apply_patch`), `bash`, `jobs`, web tools, and MCP tools via `tool(name, args)`
 and `batch([...])` without putting intermediate tool outputs into model
 history, and uses `script_tools` to inspect full JSON schemas on demand.
+For example, `script_tools({ server: "playwright", label: "Inspecting Playwright tools" })`
+returns the names, descriptions, and input schemas of all in-scope tools
+from that server, even when it has more than eight tools. Use the exact
+server ID and omit `name`, `names`, and `include_schemas` for this lookup.
 `view_image`, `skill`, and `agent` stay native top-level tools. Every child
 action inside `script` still passes through normal permission, hook, sandbox,
 plan-mode, test-loop, budget-discipline, and compaction working-memory checks.
@@ -195,11 +201,12 @@ between body chunks reaches 300 seconds by default
 `timeout: no data from the provider for 300s` error and ends the stream. This is
 not a total request deadline, so a long generation that keeps sending text,
 reasoning or tool-argument deltas keeps going. The stream also ends as soon as
-the decoder queues a terminal event: OpenAI Responses emits `Done` at
-`response.completed`, so an open body after a complete turn is not turned into a
-timeout; Chat and Anthropic emit `Done` when the body closes, so an open body
-after their end marker is still bounded by the idle timer. A non-2xx error body
-is read under a 30 second cap, or the idle bound when that is smaller, so a
+the decoder queues a terminal event. Responses uses `response.completed`;
+Chat and Messages use `[DONE]` and `message_stop` respectively. A clean close
+can also finish compatible Chat or Messages streams after a valid explicit stop
+reason. A stream that closes without confirming completion reports an error and
+does not release pending tool calls. A non-2xx error body is read under a 30
+second cap, or the idle bound when that is smaller, so a
 stalled 429/5xx body cannot block the pre-stream retry. The transport retries
 only before a successful response stream opens; once that stream is handed to
 the caller it never retries. The turn-boundary replay above still applies to a
@@ -236,6 +243,10 @@ and never prepends the default a second time; `--system` on resume appends to
 that stored prompt. A session recorded before the default prompt existed has
 `system: None` and keeps running without one, so an injected default cannot
 change an existing transcript; on such a session `--system` applies alone.
+
+Reopening a log repairs only a torn final record and keeps the valid prefix.
+A complete last record without a newline is kept. Interior corruption, unsupported
+versions, and a busy cooperating writer are reported rather than overwritten.
 
 A version-2 header also records `max_output_tokens` and `temperature`, and
 resume applies them unless a command-line flag overrides them, so the resumed
@@ -625,10 +636,11 @@ built-ins; without the flag no background machinery is registered.
   after environment variables. `keel auth set|remove|list`, atomic 0600 writes
   in a 0700 directory on Unix, and single-flight reload shared by concurrent
   resolves.
-- Narrow pre-stream retry (`Client::stream_with_retry` for connect failures,
-  429, overloaded, and 5xx before the first byte) plus turn-boundary replay in
-  `Harness` (`RunEvent::Retrying`, `--max-attempts`) that keeps failed attempts
-  in the log while `repair_transcript` excludes them from the next wire request.
+- One retry allowance per model step in `Harness` (three primary requests
+  by default, configurable with `--max-attempts`), shared by pre-stream failures
+  and failed streamed replies. `RunEvent::Retrying` reports the cause and delay
+  before retrying. Failed streamed replies stay in the log but not in the next
+  request. Standalone sessions and compaction summaries keep narrow pre-stream retry.
 - Per-model catalog for all seven providers in scope (`openai`, `anthropic`,
   `opencode`, `commandcode`, `grok`, `neuralwatt`, `custom`).
   Model facts come from a committed models.dev snapshot; endpoints, auth,

@@ -103,6 +103,16 @@ impl Client {
 
     /// One attempt. Any `Err` here is pre-stream and therefore safe to retry.
     pub async fn stream(&self, route: &Route, request: &Request) -> Result<EventStream, LlmError> {
+        self.stream_observed(route, request, None).await
+    }
+
+    /// Like [`Self::stream`], with optional payload-free HTTP boundaries.
+    pub async fn stream_observed(
+        &self,
+        route: &Route,
+        request: &Request,
+        observer: Option<&(dyn Fn(HttpPhase) + Send + Sync)>,
+    ) -> Result<EventStream, LlmError> {
         let encoded = route.protocol.encode(request)?;
         let auth = {
             let auth_spec = route.auth.clone();
@@ -147,7 +157,13 @@ impl Client {
             builder = builder.header(name, value);
         }
 
+        if let Some(observe) = observer {
+            observe(HttpPhase::Send);
+        }
         let response = builder.send().await.map_err(map_reqwest_error)?;
+        if let Some(observe) = observer {
+            observe(HttpPhase::Headers);
+        }
         let status = response.status();
 
         if !status.is_success() {
@@ -216,9 +232,21 @@ impl Client {
         request: &Request,
         policy: &RetryPolicy,
     ) -> Result<EventStream, LlmError> {
+        self.stream_with_retry_observed(route, request, policy, None)
+            .await
+    }
+
+    /// Like [`Self::stream_with_retry`]; the observer sees each HTTP send.
+    pub async fn stream_with_retry_observed(
+        &self,
+        route: &Route,
+        request: &Request,
+        policy: &RetryPolicy,
+        observer: Option<&(dyn Fn(HttpPhase) + Send + Sync)>,
+    ) -> Result<EventStream, LlmError> {
         let mut attempt = 1;
         loop {
-            match self.stream(route, request).await {
+            match self.stream_observed(route, request, observer).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => match policy.decide(&error, attempt) {
                     RetryDecision::Retry { after } => {
@@ -230,6 +258,13 @@ impl Client {
             }
         }
     }
+}
+
+/// Transport boundaries, not network or provider-attributed durations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpPhase {
+    Send,
+    Headers,
 }
 
 /// Canonical events decoded from one response body.
