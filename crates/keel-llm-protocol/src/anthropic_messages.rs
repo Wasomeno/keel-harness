@@ -681,7 +681,8 @@ struct AnthropicDecoder {
     blocks: BTreeMap<usize, Block>,
     usage: Usage,
     stop: Option<StopReason>,
-    had_tools: bool,
+    completed_tools: Vec<Block>,
+    done: bool,
 }
 
 impl AnthropicDecoder {
@@ -692,7 +693,8 @@ impl AnthropicDecoder {
             blocks: BTreeMap::new(),
             usage: Usage::default(),
             stop: None,
-            had_tools: false,
+            completed_tools: Vec::new(),
+            done: false,
         }
     }
 }
@@ -700,7 +702,7 @@ impl AnthropicDecoder {
 impl StreamDecoder for AnthropicDecoder {
     fn frame(&mut self, data: &str) -> Result<Vec<LlmEvent>, LlmError> {
         let data = data.trim();
-        if data.is_empty() {
+        if data.is_empty() || self.done {
             return Ok(Vec::new());
         }
 
@@ -784,7 +786,6 @@ impl StreamDecoder for AnthropicDecoder {
                     }
                     "tool_use" => {
                         state.kind = BlockKind::ToolUse;
-                        self.had_tools = true;
                         state.call_id = block
                             .get("id")
                             .and_then(Value::as_str)
@@ -864,7 +865,11 @@ impl StreamDecoder for AnthropicDecoder {
             "content_block_stop" => {
                 let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(block) = self.blocks.remove(&index) {
-                    events.extend(close_block(block));
+                    if block.kind == BlockKind::ToolUse {
+                        self.completed_tools.push(block);
+                    } else {
+                        events.extend(close_block(block));
+                    }
                 }
             }
             "message_delta" => {
@@ -878,7 +883,18 @@ impl StreamDecoder for AnthropicDecoder {
                     self.stop = Some(map_stop(reason));
                 }
             }
-            "message_stop" => {}
+            "message_stop" => {
+                // Be tolerant of a text-only gateway that omits the stop
+                // reason, but never infer tool authorization from the marker.
+                if self.stop.is_none()
+                    && self.started
+                    && self.completed_tools.is_empty()
+                    && !self.blocks.values().any(|b| b.kind == BlockKind::ToolUse)
+                {
+                    self.stop = Some(StopReason::EndTurn);
+                }
+                events.extend(self.finish()?);
+            }
             "error" => {
                 let message = value
                     .pointer("/error/message")
@@ -908,16 +924,60 @@ impl StreamDecoder for AnthropicDecoder {
     }
 
     fn finish(&mut self) -> Result<Vec<LlmEvent>, LlmError> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        self.done = true;
         let mut events = Vec::new();
+        let mut unclosed_tool = false;
         for (_, block) in std::mem::take(&mut self.blocks) {
-            events.extend(close_block(block));
+            if block.kind == BlockKind::ToolUse {
+                unclosed_tool = true;
+            } else {
+                events.extend(close_block(block));
+            }
         }
         events.push(LlmEvent::Usage(self.usage));
-        let stop = self.stop.unwrap_or(if self.had_tools {
-            StopReason::ToolUse
-        } else {
-            StopReason::EndTurn
-        });
+        let mut tools = std::mem::take(&mut self.completed_tools);
+        let stop = match self.stop {
+            Some(StopReason::Error) => {
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::InvalidRequest,
+                    "anthropic-messages: unrecognized or unsupported stop reason",
+                )));
+                return Ok(events);
+            }
+            Some(StopReason::ToolUse) if unclosed_tool || tools.is_empty() => {
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::Network,
+                    "anthropic-messages: tool use ended without a complete tool block",
+                )));
+                return Ok(events);
+            }
+            Some(StopReason::EndTurn | StopReason::StopSequence)
+                if unclosed_tool || !tools.is_empty() =>
+            {
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::Network,
+                    "anthropic-messages: tool use ended without a tool-use stop reason",
+                )));
+                return Ok(events);
+            }
+            Some(stop) => stop,
+            None => {
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::Network,
+                    "anthropic-messages: stream ended without a confirmed finish",
+                )));
+                return Ok(events);
+            }
+        };
+        if stop == StopReason::ToolUse {
+            tools.sort_by_key(|block| block.slot);
+            for block in tools {
+                events.extend(close_block(block));
+            }
+        }
         events.push(LlmEvent::Done { stop });
         Ok(events)
     }
@@ -968,11 +1028,13 @@ fn close_block(block: Block) -> Vec<LlmEvent> {
 
 fn map_stop(reason: &str) -> StopReason {
     match reason {
-        "max_tokens" => StopReason::MaxTokens,
+        "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
         "tool_use" => StopReason::ToolUse,
         "stop_sequence" => StopReason::StopSequence,
+        "end_turn" => StopReason::EndTurn,
         "refusal" => StopReason::Refusal,
-        _ => StopReason::EndTurn,
+        "cancelled" | "canceled" => StopReason::Aborted,
+        _ => StopReason::Error,
     }
 }
 

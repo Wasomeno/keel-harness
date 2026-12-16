@@ -12,10 +12,11 @@
 //! 2. A cancellation stops the loop; it does not leave a half-written
 //!    transcript. The remaining calls get explicit cancelled results.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -24,8 +25,9 @@ use keel_llm_types::{
     Content, LlmError, LlmEvent, Message, Part, Role, StopReason, ToolCall, ToolCallId, ToolSpec,
     Usage,
 };
+use keel_tools::bounded_read;
 use keel_tools::{
-    ImageAttachment, PermissionDecision, PermissionGate, SessionState, Tool, ToolContext,
+    ImageAttachment, ObservedFileChange, PermissionDecision, PermissionGate, SessionState, Tool, ToolContext,
     ToolLimits, ToolOutcome, ToolRegistry, Workspace, truncate_output,
 };
 use tokio::sync::mpsc;
@@ -36,7 +38,7 @@ use crate::code_mode::{self, ScriptToolRecord, ToolMode};
 use crate::compact::CompactionReason;
 use crate::hooks::{HookConfig, ToolHook};
 use crate::prompt::{PLAN_MODE_OFF_NOTICE, SYSTEM_PROMPT_SEPARATOR, plan_mode_prompt};
-use crate::session::Session;
+use crate::session::{Session, StepAttempts, StepError, StepEvent};
 use crate::skills::SkillCatalog;
 use crate::subagent::sources::SourceLocations;
 use crate::subagent::{
@@ -45,6 +47,7 @@ use crate::subagent::{
 use crate::test_loop::{
     TestOutcome, TestStatus, parse_test_output, test_command, verification_prompt,
 };
+use crate::timing::TimingPhase;
 use crate::working_memory::MemoryStats;
 
 #[derive(Debug)]
@@ -89,6 +92,8 @@ pub struct Harness {
     /// off restores the original selection.
     configured_tools: Vec<ToolSpec>,
     tool_mode: ToolMode,
+    script_output_events: bool,
+    bounded_list_read: bool,
     /// Additional tool names the host keeps as native top-level tools in
     /// `ToolMode::CodeV1` (for example chat-card UI tools).
     native_tools: BTreeSet<String>,
@@ -103,13 +108,17 @@ pub struct Harness {
     /// The plan-mode prompt appended to `session.system` at startup, if any.
     plan_prompt_in_system: Option<String>,
     source_locations: Option<SourceLocations>,
+    /// Only uncertain effects, keyed by tool and actual arguments, not model
+    /// call IDs. Scoped to one run: a new input can be a deliberate repeat.
+    uncertain_effects: HashMap<String, HashSet<serde_json::Value>>,
 }
 
 #[derive(Debug)]
 pub enum RunEvent<'a> {
     Model(&'a LlmEvent),
-    /// The turn failed mid-stream and is being replayed. The failed attempt
-    /// stays in history, where repair hides it from the next request.
+    /// Another primary request was scheduled for this model step. The
+    /// one-based attempt counts failed requests for this step. Mid-stream
+    /// failures remain in history but are omitted on replay.
     Retrying {
         attempt: u32,
         after: Duration,
@@ -125,6 +134,11 @@ pub enum RunEvent<'a> {
         call_id: &'a str,
         name: &'a str,
         is_error: bool,
+        /// A transport/runner outcome, never inferred from result text.
+        effect_unknown: bool,
+        /// This Code Mode wrapper also emitted child tool results.
+        summarizes_children: bool,
+        observed_file_change: Option<&'a ObservedFileChange>,
         preview: &'a str,
         output: &'a str,
         images: &'a [ImageAttachment],
@@ -261,6 +275,7 @@ impl Harness {
         }
         let configured_tools = session.tools.clone();
         let base_tools = Arc::clone(&tools);
+        let retry = session.retry.clone();
         Self {
             session,
             tools,
@@ -270,7 +285,7 @@ impl Harness {
             workspace,
             limits: ToolLimits::default(),
             max_turns: 24,
-            retry: RetryPolicy::default(),
+            retry,
             cancel: CancellationToken::new(),
             budget: BudgetState::new(BudgetConfig::default()),
             test_loop: false,
@@ -288,12 +303,15 @@ impl Harness {
             sandbox: false,
             configured_tools,
             tool_mode: ToolMode::Direct,
+            script_output_events: false,
+            bounded_list_read: false,
             native_tools: BTreeSet::new(),
             plan_mode: false,
             plan_mode_announced: None,
             plan_mode_prompt_override: None,
             plan_prompt_in_system: None,
             source_locations: None,
+            uncertain_effects: HashMap::new(),
         }
     }
 
@@ -321,6 +339,12 @@ impl Harness {
         self
     }
 
+    /// Stops single subagents of this harness's runs by id (`None` without
+    /// subagents). Take it before `run`; it stays valid across runs.
+    pub fn subagent_stopper(&self) -> Option<crate::subagent::SubagentStopper> {
+        self.subagents.as_ref().map(|rt| rt.stopper())
+    }
+
     /// Current subagent nesting depth (`0` for a root harness).
     pub fn subagent_depth(&self) -> usize {
         self.subagents.as_ref().map_or(0, |rt| rt.depth())
@@ -336,19 +360,30 @@ impl Harness {
 
     fn attach_subagent_runtime(&mut self, runtime: Arc<SubagentRuntime>) {
         if runtime.can_spawn() {
-            let agent_tool = AgentTool::new(Arc::clone(&runtime), runtime.catalog().clone());
-            let spec = agent_tool.spec();
             let mut merged = self.base_tools.filter(|_, _| true);
-            merged.register(agent_tool);
-            self.tools = Arc::new(merged);
-            if !self
-                .configured_tools
-                .iter()
-                .any(|existing| existing.name == AGENT_TOOL_NAME)
-            {
-                self.configured_tools.push(spec);
-                self.configured_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut specs = Vec::new();
+            // With fresh subagents on, an empty catalog means no `agent` tool.
+            if !runtime.fresh_enabled() || !runtime.catalog().is_empty() {
+                let agent_tool = AgentTool::new(Arc::clone(&runtime), runtime.catalog().clone());
+                specs.push(agent_tool.spec());
+                merged.register(agent_tool);
             }
+            if runtime.fresh_enabled() {
+                let spawn_tool = crate::subagent::SpawnTool::new(Arc::clone(&runtime));
+                specs.push(spawn_tool.spec());
+                merged.register(spawn_tool);
+            }
+            self.tools = Arc::new(merged);
+            for spec in specs {
+                if !self
+                    .configured_tools
+                    .iter()
+                    .any(|existing| existing.name == spec.name)
+                {
+                    self.configured_tools.push(spec);
+                }
+            }
+            self.configured_tools.sort_by(|a, b| a.name.cmp(&b.name));
             self.sync_advertised_tools();
         }
         self.subagents = Some(runtime);
@@ -390,6 +425,14 @@ impl Harness {
     /// before permission checks, hooks, or execution.
     pub fn with_plan_mode(mut self, enabled: bool) -> Self {
         self.set_plan_mode(enabled);
+        self
+    }
+
+    /// Include bounded child tool text in local completion events. This can
+    /// include intermediate file contents. Model history still only receives
+    /// the script result, and images stay attached to the parent.
+    pub fn with_script_output_events(mut self) -> Self {
+        self.script_output_events = true;
         self
     }
 
@@ -451,8 +494,19 @@ impl Harness {
 
     /// Policy for replaying a turn that failed after output arrived. Pre-stream
     /// retries use the session's own policy.
+    /// Override the per-model-step policy inherited from the Session. This
+    /// covers both failures before a stream opens and failed partial replies.
+    /// Compaction summary requests retain the Session policy.
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Enables desktop's native scoped listing/read coordinator. The ordinary
+    /// permission gate, tool identities, and registered leaf hooks still apply.
+    pub fn with_bounded_list_read(mut self) -> Self {
+        self.bounded_list_read = bounded_read::supported();
+        self.sync_advertised_tools();
         self
     }
 
@@ -553,6 +607,7 @@ impl Harness {
         F: for<'a> FnMut(RunEvent<'a>),
     {
         self.budget.reset();
+        self.uncertain_effects.clear();
         let mut usage = Usage::default();
         let mut compaction_usage = Usage::default();
         let mut subagent_usage = Usage::default();
@@ -608,13 +663,21 @@ impl Harness {
 
             self.budget.begin_turn(self.workspace.root());
 
-            let mut attempt = 1;
+            let mut attempts = StepAttempts::managed(&self.retry);
             let outcome = loop {
                 let result = self
                     .session
-                    .step_streaming_cancellable(next_input.as_deref(), &self.cancel, |event| {
-                        on_event(RunEvent::Model(event));
-                    })
+                    .step_streaming_cancellable(
+                        next_input.as_deref(),
+                        &self.cancel,
+                        &mut attempts,
+                        |event| match event {
+                            StepEvent::Model(event) => on_event(RunEvent::Model(event)),
+                            StepEvent::OverflowRetry { attempt, error } => {
+                                report_retry(&mut on_event, attempt, Duration::ZERO, error)
+                            }
+                        },
+                    )
                     .await;
                 // Summary usage is accumulated by the session before it knows
                 // whether the compaction will succeed. Drain it here so a
@@ -632,8 +695,37 @@ impl Harness {
                         summary_usage: stats.usage,
                     });
                 }
-                let outcome = match result {
-                    Ok(outcome) => outcome,
+                let retryable_error = match &result {
+                    Ok(outcome) => outcome.error.as_ref(),
+                    Err(StepError::Provider(error)) => Some(error),
+                    Err(StepError::Other(_)) => None,
+                };
+                if !self.cancel.is_cancelled()
+                    && let Some(error) = retryable_error
+                    && let RetryDecision::Retry { after } =
+                        self.retry.decide(error, attempts.attempts)
+                {
+                    report_retry(&mut on_event, attempts.attempts, after, error);
+                    if !self.sleep_unless_cancelled(after).await {
+                        let (turns, last) = match result {
+                            Ok(outcome) => (turn, Some(outcome.message)),
+                            Err(_) => (turn - 1, last),
+                        };
+                        return Ok(self.outcome(
+                            turns,
+                            usage,
+                            compaction_usage,
+                            subagent_usage,
+                            RunStop::Cancelled,
+                            None,
+                            last,
+                        ));
+                    }
+                    continue;
+                }
+
+                match result {
+                    Ok(outcome) => break outcome,
                     Err(error) => {
                         if self.cancel.is_cancelled() {
                             return Ok(self.outcome(
@@ -646,54 +738,20 @@ impl Harness {
                                 last,
                             ));
                         }
-                        // No `RunOutcome` exists to carry the spent side usage.
+                        // No RunOutcome exists to carry the spent side usage.
                         // Put it back so a budgeting caller can still drain and
                         // charge it after the error.
                         self.session.restore_compaction_usage(compaction_usage);
                         if let Some(rt) = &self.subagents {
                             rt.restore_usage(subagent_usage);
                         }
-                        return Err(error);
+                        return Err(error.into_inner());
                     }
-                };
-
-                if self.cancel.is_cancelled() {
-                    break outcome;
-                }
-
-                let Some(error) = outcome.error.clone() else {
-                    break outcome;
-                };
-                match self.retry.decide(&error, attempt) {
-                    RetryDecision::Retry { after } => {
-                        let summary = format!("{}: {}", error.kind.as_str(), error.message);
-                        on_event(RunEvent::Retrying {
-                            attempt,
-                            after,
-                            error: &summary,
-                        });
-                        if !self.sleep_unless_cancelled(after).await {
-                            return Ok(self.outcome(
-                                turn,
-                                usage,
-                                compaction_usage,
-                                subagent_usage,
-                                RunStop::Cancelled,
-                                None,
-                                Some(outcome.message),
-                            ));
-                        }
-                        // The user input was committed when the first attempt
-                        // opened the stream, so a replay sends no new input.
-                        next_input = None;
-                        attempt += 1;
-                    }
-                    RetryDecision::Fail => break outcome,
                 }
             };
 
             usage += outcome.message.usage;
-            let stop = outcome.message.stop.unwrap_or(StopReason::EndTurn);
+            let stop = outcome.message.stop.unwrap_or(StopReason::Error);
             let failed = outcome.message.error.is_some();
             let message = outcome.message.clone();
             last = Some(message);
@@ -712,6 +770,19 @@ impl Harness {
                 ));
             }
 
+            if stop == StopReason::Aborted {
+                self.finish_turn_and_report(&mut on_event, None);
+                return Ok(self.outcome(
+                    turn,
+                    usage,
+                    compaction_usage,
+                    subagent_usage,
+                    RunStop::Cancelled,
+                    Some("The provider interrupted its response.".into()),
+                    last,
+                ));
+            }
+
             if failed {
                 self.finish_turn_and_report(&mut on_event, None);
                 return Ok(self.outcome(
@@ -726,6 +797,18 @@ impl Harness {
             }
 
             let calls = tool_calls(last.as_ref().expect("message was just stored"));
+            if let Some(detail) = incompatible_model_stop(stop, !calls.is_empty()) {
+                self.finish_turn_and_report(&mut on_event, None);
+                return Ok(self.outcome(
+                    turn,
+                    usage,
+                    compaction_usage,
+                    subagent_usage,
+                    RunStop::Failed,
+                    Some(detail.to_owned()),
+                    last,
+                ));
+            }
             if calls.is_empty() {
                 self.finish_turn_and_report(&mut on_event, None);
                 if self.test_loop && !self.verify_prompted && turn < self.max_turns {
@@ -783,6 +866,13 @@ impl Harness {
                     break;
                 }
 
+                if calls[index].name == bounded_read::NAME && self.owns_bounded_list_read() {
+                    results.push(self.run_bounded_list_read(&calls[index], &mut on_event).await);
+                    index += 1;
+                    cancelled = self.cancel.is_cancelled();
+                    continue;
+                }
+
                 if self.tool_mode == ToolMode::CodeV1
                     && matches!(
                         calls[index].name.as_str(),
@@ -837,6 +927,7 @@ impl Harness {
                 }
             }
 
+            self.session.note_timing(TimingPhase::ToolBatchReady);
             let mut message = Message::new(Role::User);
             message.parts = results;
             self.session.push_message(message);
@@ -849,6 +940,8 @@ impl Harness {
             for images in image_messages {
                 self.session.push_message(image_message(images));
             }
+            // Committed to the next request's history, not a durability claim.
+            self.session.note_timing(TimingPhase::ToolResultsCommitted);
 
             if cancelled {
                 self.finish_turn_and_report(&mut on_event, None);
@@ -995,8 +1088,9 @@ impl Harness {
     /// Waits out a backoff, or returns `false` if the run was cancelled first.
     async fn sleep_unless_cancelled(&self, after: Duration) -> bool {
         tokio::select! {
-            () = tokio::time::sleep(after) => true,
+            biased;
             () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep(after) => true,
         }
     }
 
@@ -1107,10 +1201,32 @@ impl Harness {
                 self.session.tools.extend(code_mode::specs(&script_tools));
             }
         }
+        if self.can_list_read() {
+            self.session.tools.push(bounded_read::spec());
+        }
+    }
+
+    fn owns_bounded_list_read(&self) -> bool {
+        self.bounded_list_read
+            && self.tools.get(bounded_read::NAME).is_none()
+            && !self.configured_tools.iter().any(|spec| spec.name == bounded_read::NAME)
+    }
+
+    fn can_list_read(&self) -> bool {
+        self.owns_bounded_list_read()
+            && !self.plan_mode
+            && ["glob", "read"].iter().all(|name| {
+                self.configured_tools.iter().any(|spec| spec.name == *name)
+                    && self.tools.get(name).is_some_and(|tool| {
+                        tool.read_only() && tool.bounded_read_compatible()
+                    })
+            })
     }
 
     fn stays_native(&self, name: &str) -> bool {
-        code_mode::stays_native(name) || self.native_tools.contains(name)
+        (name == bounded_read::NAME && self.owns_bounded_list_read())
+            || code_mode::stays_native(name)
+            || self.native_tools.contains(name)
     }
 
     fn script_tool_in_scope(&self, name: &str) -> bool {
@@ -1176,14 +1292,221 @@ impl Harness {
 
     /// Whether `call` names a registered tool that may run beside another.
     fn is_parallel_safe(&self, call: &ToolCall) -> bool {
-        if self.tool_mode == ToolMode::CodeV1
-            && matches!(call.name.as_str(), code_mode::SCRIPT | code_mode::CATALOG)
+        if (call.name == bounded_read::NAME && self.owns_bounded_list_read())
+            || (self.tool_mode == ToolMode::CodeV1
+                && matches!(call.name.as_str(), code_mode::SCRIPT | code_mode::CATALOG))
         {
             return false;
         }
         self.tools
             .get(&call.name)
             .is_some_and(|tool| tool.parallel_safe())
+    }
+
+    async fn run_bounded_list_read<F>(&mut self, call: &ToolCall, on_event: &mut F) -> Part
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        if !self.can_list_read() || !self.session.tools.iter().any(|spec| spec.name == call.name) {
+            return Part::tool_result(call.id.clone(), r#"{"status":"unavailable","files":[]}"#, true);
+        }
+        let summary = "Listing and reading scoped records";
+        let start = Instant::now();
+        on_event(RunEvent::ToolStarted {
+            call_id: call.id.as_str(),
+            name: &call.name,
+            summary,
+            arguments: if call.arguments.len() <= 2_048 { &call.arguments } else { "{}" },
+        });
+        let limit = self.limits.max_output_bytes.min(bounded_read::MAX_RESULT_BYTES);
+        let cancel = self.cancel.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let mut files = Vec::new();
+        let mut children = 0usize;
+        let (status, reason) = if limit < 256 {
+            ("failed", Some("result_limit"))
+        } else {
+            match bounded_read::Selection::parse(&call.arguments) {
+                Err(reason) => ("failed", Some(reason)),
+                Ok(selection) => {
+                    let scope = selection.approval_arguments();
+                    let prompt = selection.approval_summary();
+                    let decision = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => PermissionDecision::deny("cancelled"),
+                        result = self.permissions.check(bounded_read::NAME, &prompt, &scope, &cancel) => result,
+                    };
+                    if cancel.is_cancelled() {
+                        ("cancelled", Some("scope_approval_stopped"))
+                    } else if !decision.is_allowed() {
+                        ("denied", Some("scope_not_approved"))
+                    } else {
+                        let now = Instant::now();
+                        let deadline = now + self.limits.timeout.min(Duration::from_secs(15));
+                        let deadline = self.limits.deadline.map_or(deadline, |run| deadline.min(run));
+                        let disk_timer = cancel.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                () = disk_timer.cancelled() => {}
+                                () = tokio::time::sleep_until(deadline.into()) => disk_timer.cancel(),
+                            }
+                        });
+                        if self.deadline_passed() {
+                            cancel.cancel();
+                        }
+                        self.read_scoped_files(
+                            &call.id, selection, &mut files, &mut children, limit, &cancel, on_event,
+                        ).await
+                    }
+                }
+            }
+        };
+        let output = serde_json::json!({"status": status, "reason": reason, "files": files}).to_string();
+        let error = !matches!(status, "complete" | "no_match");
+        on_event(RunEvent::ToolFinished {
+            call_id: call.id.as_str(),
+            name: &call.name,
+            is_error: error,
+            effect_unknown: false,
+            summarizes_children: children > 0,
+            observed_file_change: None,
+            preview: summary,
+            output: &output,
+            images: &[],
+            duration_ms: u64::try_from(start.elapsed().as_millis()).ok(),
+        });
+        Part::tool_result(call.id.clone(), output, error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_scoped_files<F>(
+        &mut self,
+        id: &ToolCallId,
+        selection: bounded_read::Selection,
+        files: &mut Vec<bounded_read::Evidence>,
+        children: &mut usize,
+        limit: usize,
+        cancel: &CancellationToken,
+        on_event: &mut F,
+    ) -> (&'static str, Option<&'static str>)
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        let scan = Arc::new(std::sync::Mutex::new(None));
+        let listing = ToolCall {
+            id: ToolCallId::new(format!("{}/list_read/list", id.as_str())),
+            name: "glob".to_owned(),
+            arguments: selection.listing_arguments().to_string(),
+        };
+        *children += 1;
+        let listing_result = self.bounded_leaf(
+            &listing, bounded_read::Leaf::List(selection, Arc::clone(&scan)), cancel, on_event,
+        ).await;
+        if let Err(status) = listing_result {
+            return status;
+        }
+        let found = scan.lock().ok().and_then(|mut slot| slot.take());
+        let Some(found) = found else {
+            return ("failed", Some("listing_receipt_missing"));
+        };
+        if cancel.is_cancelled() {
+            return ("cancelled", Some("listing_stopped"));
+        }
+        if found.is_empty() {
+            return ("no_match", None);
+        }
+
+        let mut remaining = bounded_read::MAX_IO_BYTES;
+        for index in 0..found.len() {
+            if remaining == 0 {
+                return ("partial", Some("total_io_limit"));
+            }
+            if cancel.is_cancelled() {
+                return ("cancelled", Some("read_stopped"));
+            }
+            let path = found.path(index);
+            let call = ToolCall {
+                id: ToolCallId::new(format!("{}/list_read/{}", id.as_str(), index + 1)),
+                name: "read".to_owned(),
+                arguments: serde_json::json!({"path": path}).to_string(),
+            };
+            *children += 1;
+            match self.bounded_leaf(
+                &call, bounded_read::Leaf::Read(Arc::clone(&found), index, remaining), cancel, on_event,
+            ).await {
+                Ok(text) => {
+                    remaining -= text.len();
+                    files.push(bounded_read::Evidence { path, text });
+                    // Include JSON escaping, filename overhead, and space for
+                    // a typed failure rather than truncating a complete result.
+                    if serde_json::to_vec(files).map_or(true, |data| data.len() > limit - 160) {
+                        files.pop();
+                        return (if files.is_empty() { "failed" } else { "partial" }, Some("result_limit"));
+                    }
+                }
+                Err((status, reason)) => {
+                    return (if files.is_empty() || status == "cancelled" { status } else { "partial" }, reason);
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return ("cancelled", Some("read_stopped"));
+        }
+        ("complete", None)
+    }
+
+    async fn bounded_leaf<F>(
+        &mut self,
+        call: &ToolCall,
+        leaf: bounded_read::Leaf,
+        cancel: &CancellationToken,
+        on_event: &mut F,
+    ) -> Result<String, (&'static str, Option<&'static str>)>
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        let prepared = self.prepare_dispatch_with(call, cancel, Some(leaf), on_event).await;
+        let mut one = [prepared];
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                one[0].future = None;
+                one[0].outcome = Some(ToolOutcome::error("cancelled"));
+            }
+            () = run_batch(&mut one) => {}
+        }
+        let [prepared] = one;
+        let denied = prepared.permission_denied;
+        let complete_text = prepared.outcome.as_ref()
+            .filter(|outcome| !outcome.is_error)
+            .map(|outcome| outcome.text.clone());
+        let recorded = self.observe_tool(prepared, None, on_event);
+        if cancel.is_cancelled() {
+            return Err(("cancelled", Some("leaf_stopped")));
+        }
+        if denied {
+            return Err(("denied", Some("leaf_denied")));
+        }
+        if recorded.is_error {
+            // Do not echo arbitrary policy, hook, or source strings to the
+            // parent result. Retain only fixed coarse leaf reason codes.
+            let reason = match recorded.text.as_str() {
+                "ignore_policy_requires_ordinary_tools" => "ignore_policy_requires_ordinary_tools",
+                "ignore_policy_unavailable" => "ignore_policy_unavailable",
+                "protected_or_ambiguous_path" => "protected_or_ambiguous_path",
+                "not_regular_file" => "not_regular_file",
+                "ambiguous_filename" => "ambiguous_filename",
+                "not_utf8_text" => "not_utf8_text",
+                "scan_limit" => "scan_limit",
+                "match_limit" => "match_limit",
+                "file_limit" => "file_limit",
+                "total_io_limit" => "total_io_limit",
+                "aliased_file" | "aliased_or_changed_file" => "aliased_or_changed_file",
+                _ => "leaf_failed",
+            };
+            return Err(("failed", Some(reason)));
+        }
+        complete_text.ok_or(("failed", Some("read_receipt_missing")))
     }
 
     async fn run_code_call<F>(
@@ -1251,6 +1574,9 @@ impl Harness {
             call_id: call.id.as_str(),
             name: &call.name,
             is_error: outcome.is_error,
+            effect_unknown: outcome.effect_unknown,
+            summarizes_children: child_calls > 0,
+            observed_file_change: None,
             preview: &preview(&output, 160),
             output: &output,
             images: &[],
@@ -1298,6 +1624,7 @@ impl Harness {
         let mut worker = tokio::task::spawn_blocking(move || {
             code_mode::execute(&code, &tool_names, send, worker_cancel, deadline)
         });
+        let mut unknown_child = false;
         let result = loop {
             tokio::select! {
                 biased;
@@ -1316,10 +1643,20 @@ impl Harness {
                     let outcomes = self
                         .dispatch_script_batch(id, count, request.calls, &cancel, image_messages, on_event)
                         .await;
+                    unknown_child |= outcomes.iter().any(|result| result.effect_unknown);
                     let _ = request.reply.send(outcomes);
                 }
             }
         };
+        // Only the parent result reaches model history. Don't let a script
+        // swallow an uncertain child, or leak its hidden output to the model.
+        if unknown_child {
+            let detail = match result {
+                Ok(text) => format!("A script tool had an uncertain result. Script output: {text}"),
+                Err(error) => format!("Script stopped after {count} child call(s): {error}"),
+            };
+            return ToolOutcome::unknown_effect(detail);
+        }
         match result {
             Ok(text) => ToolOutcome::ok(text),
             Err(error) => ToolOutcome::error(format!(
@@ -1406,27 +1743,7 @@ impl Harness {
                 let outcome = self.observe_tool(
                     prepared,
                     Some(self.limits.max_output_bytes.min(code_mode::MAX_TOOL_BYTES)),
-                    &mut |event| match event {
-                        // Nested output is for the script, not the terminal/trace.
-                        RunEvent::ToolFinished {
-                            call_id,
-                            name,
-                            is_error,
-                            duration_ms,
-                            ..
-                        } => {
-                            on_event(RunEvent::ToolFinished {
-                                call_id,
-                                name,
-                                is_error,
-                                duration_ms,
-                                images: &[],
-                                output: "",
-                                preview: "result retained inside script",
-                            });
-                        }
-                        other => on_event(other),
-                    },
+                    on_event,
                 );
                 let mut child_facts = crate::working_memory::ObservedFacts::default();
                 child_facts.observe_tool_call(
@@ -1443,9 +1760,8 @@ impl Harness {
                     image_messages.push(outcome.images);
                 }
                 results.push(ToolOutcome {
-                    text: outcome.text,
-                    is_error: outcome.is_error,
                     images: Vec::new(),
+                    ..outcome
                 });
             }
             index = end;
@@ -1454,13 +1770,24 @@ impl Harness {
     }
 
     fn parallel_batch_end(&self, calls: &[ToolCall], index: usize) -> usize {
-        let mut end = index + 1;
-        if self.is_parallel_safe(&calls[index]) {
-            while end < calls.len() && self.is_parallel_safe(&calls[end]) {
-                end += 1;
+        let mut mutations = HashSet::new();
+        let mut end = index;
+        for call in &calls[index..] {
+            if !self.is_parallel_safe(call) {
+                break;
             }
+            // An identical possible mutation must observe the prior result
+            // before it starts. Unrelated calls and reads can still overlap.
+            if let Some(tool) = self.tools.get(&call.name)
+                && !tool.read_only()
+                && let Ok(args) = parse_arguments(&call.arguments)
+                && !mutations.insert((&call.name, tool.effect_arguments(args)))
+            {
+                break;
+            }
+            end += 1;
         }
-        end
+        end.max(index + 1)
     }
 
     /// Resolves, announces, parses and permission-checks one call. The result
@@ -1492,6 +1819,19 @@ impl Harness {
         &self,
         call: &ToolCall,
         cancel: &CancellationToken,
+        on_event: &mut F,
+    ) -> PreparedCall
+    where
+        F: for<'a> FnMut(RunEvent<'a>),
+    {
+        self.prepare_dispatch_with(call, cancel, None, on_event).await
+    }
+
+    async fn prepare_dispatch_with<F>(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        bounded_leaf: Option<bounded_read::Leaf>,
         on_event: &mut F,
     ) -> PreparedCall
     where
@@ -1546,20 +1886,36 @@ impl Harness {
             );
         }
 
+        // A provider can issue the same operation with a fresh call ID even
+        // after the tool explicitly warned it that the outcome was unknown.
+        // Refuse before asking for permission or running another tool hook.
+        if let Some(unknown) = self.uncertain_effects.get(&call.name)
+            && unknown.contains(&tool.effect_arguments(arguments.clone()))
+        {
+            return PreparedCall::immediate(
+                call,
+                ToolOutcome::unknown_effect("An identical call was not repeated in this run."),
+                true,
+                summary,
+            );
+        }
+
         let permission = tokio::select! {
             biased;
             () = cancel.cancelled() => PermissionDecision::deny("cancelled"),
             decision = self.permissions.check(&call.name, &summary, &arguments, cancel) => decision,
         };
         match permission {
-            PermissionDecision::Deny { reason } => PreparedCall::immediate(
-                call,
-                ToolOutcome::error(format!("permission denied: {reason}")),
-                true,
-                summary,
-            ),
+            PermissionDecision::Deny { reason } => {
+                let mut result = PreparedCall::immediate(
+                    call, ToolOutcome::error(format!("permission denied: {reason}")), true, summary,
+                );
+                result.permission_denied = true;
+                result
+            }
             PermissionDecision::Allow => {
                 let cancel = cancel.clone();
+                let run_cancel = self.cancel.clone();
                 let limits = self.limits.clone();
                 let context = ToolContext {
                     workspace: self.workspace.clone(),
@@ -1575,6 +1931,7 @@ impl Harness {
                 let tool_name = call.name.clone();
                 let call_id = call.id.as_str().to_owned();
                 let hook_input = arguments.clone();
+                let raw_evidence = bounded_leaf.is_some();
                 let future = Box::pin(async move {
                     if cancel.is_cancelled() {
                         return ToolOutcome::error("cancelled before execution");
@@ -1590,8 +1947,41 @@ impl Harness {
                     if let Err(message) = hooks.pre_tool(&hook_call).await {
                         return ToolOutcome::error(message);
                     }
+                    // The biased select can cancel even before it first
+                    // polls the tool. Only execution actually entered loses
+                    // the assurance that nothing could have committed.
+                    let execution_started = AtomicBool::new(false);
+                    let execution_failure = |message: String| {
+                        if tool.read_only() || !execution_started.load(Ordering::Relaxed) {
+                            ToolOutcome::error(message)
+                        } else {
+                            ToolOutcome::unknown_effect(message)
+                        }
+                    };
+                    let cancelled = || {
+                        if !execution_started.load(Ordering::Relaxed) {
+                            ToolOutcome::error("cancelled before execution")
+                        } else if run_cancel.is_cancelled() {
+                            if tool.read_only() {
+                                ToolOutcome::error("cancelled")
+                            } else {
+                                execution_failure("cancelled during tool execution".into())
+                            }
+                        } else {
+                            // A script deadline can expire while a child is
+                            // running, without cancelling the enclosing run.
+                            execution_failure(
+                                "script deadline reached during tool execution".into(),
+                            )
+                        }
+                    };
                     let run_tool = async {
-                        if tool_name == AGENT_TOOL_NAME {
+                        execution_started.store(true, Ordering::Relaxed);
+                        if let Some(leaf) = bounded_leaf {
+                            leaf.execute(&context).await
+                        } else if tool_name == AGENT_TOOL_NAME
+                            || tool_name == crate::subagent::SPAWN_TOOL_NAME
+                        {
                             crate::subagent::PARENT_CALL_ID
                                 .scope(call_id.clone(), tool.execute(arguments, &context))
                                 .await
@@ -1603,10 +1993,10 @@ impl Harness {
                         let execution = tokio::time::timeout(timeout, run_tool);
                         tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => return ToolOutcome::error("cancelled"),
+                            _ = cancel.cancelled() => return cancelled(),
                             result = execution => match result {
                                 Ok(outcome) => outcome,
-                                Err(_) => ToolOutcome::error(format!(
+                                Err(_) => execution_failure(format!(
                                     "tool timed out after {}ms",
                                     timeout.as_millis()
                                 )),
@@ -1615,17 +2005,23 @@ impl Harness {
                     } else {
                         tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => return ToolOutcome::error("cancelled"),
+                            _ = cancel.cancelled() => return cancelled(),
                             outcome = run_tool => outcome,
                         }
                     };
                     if let Err(message) = hooks.post_tool(&hook_call, &outcome.text).await {
+                        if raw_evidence {
+                            return ToolOutcome::error("post_hook_failed");
+                        }
                         let text = if outcome.text.is_empty() {
                             message
                         } else {
                             format!("{}\n\n{message}", outcome.text)
                         };
-                        return ToolOutcome::error(text);
+                        return ToolOutcome {
+                            effect_unknown: outcome.effect_unknown,
+                            ..ToolOutcome::error(text)
+                        };
                     }
                     outcome
                 });
@@ -1635,6 +2031,8 @@ impl Harness {
                     arguments: call.arguments.clone(),
                     summary,
                     announced: true,
+                    permission_denied: false,
+                    raw_evidence,
                     outcome: None,
                     future: Some(future),
                     test_command,
@@ -1673,14 +2071,28 @@ impl Harness {
             text: raw_text,
             is_error,
             images,
+            effect_unknown,
+            observed_file_change,
         } = prepared
             .outcome
             .expect("every prepared call has an outcome before it is finished");
+        if effect_unknown
+            && let Some(tool) = self.tools.get(&prepared.name)
+            && !tool.read_only()
+            && let Ok(args) = parse_arguments(&prepared.arguments)
+        {
+            self.uncertain_effects
+                .entry(prepared.name.clone())
+                .or_default()
+                .insert(tool.effect_arguments(args));
+        }
         let text = match script_output_limit {
             Some(limit) => code_mode::bounded_output(&raw_text, limit),
             None => truncate_output(&raw_text, self.limits.max_output_bytes),
         };
-        if !is_error && let Some(locations) = &mut self.source_locations {
+        if !is_error && !prepared.raw_evidence
+            && let Some(locations) = &mut self.source_locations
+        {
             locations.observe(
                 self.workspace.root(),
                 &prepared.name,
@@ -1712,15 +2124,24 @@ impl Harness {
         let duration_ms = prepared
             .started_at
             .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        let preview = preview(&text, 160);
         if prepared.announced {
+            let nested = script_output_limit.is_some();
+            let hidden = nested && !self.script_output_events;
+            let preview = if hidden {
+                "result retained inside script".to_owned()
+            } else {
+                preview(&text, 160)
+            };
             on_event(RunEvent::ToolFinished {
                 call_id: prepared.call_id.as_str(),
                 name: prepared.name.as_str(),
                 is_error,
+                effect_unknown,
+                summarizes_children: false,
+                observed_file_change: observed_file_change.as_ref(),
                 preview: &preview,
-                output: &text,
-                images: &images,
+                output: if hidden { "" } else { &text },
+                images: if nested { &[] } else { &images },
                 duration_ms,
             });
         }
@@ -1728,6 +2149,8 @@ impl Harness {
             text,
             is_error,
             images,
+            effect_unknown,
+            observed_file_change,
         }
     }
 }
@@ -1768,6 +2191,8 @@ struct PreparedCall {
     /// Whether `ToolStarted` was emitted for this call. Unknown tools and
     /// malformed arguments have no events, matching the sequential loop.
     announced: bool,
+    permission_denied: bool,
+    raw_evidence: bool,
     outcome: Option<ToolOutcome>,
     future: Option<ToolFutureBox>,
     /// Set when the call is a `bash` command that looks like a test runner.
@@ -1784,12 +2209,26 @@ impl PreparedCall {
             arguments: call.arguments.clone(),
             summary,
             announced,
+            permission_denied: false,
+            raw_evidence: false,
             outcome: Some(outcome),
             future: None,
             test_command: None,
             started_at: None,
         }
     }
+}
+
+fn report_retry<F>(on_event: &mut F, attempt: u32, after: Duration, error: &LlmError)
+where
+    F: for<'a> FnMut(RunEvent<'a>),
+{
+    let summary = format!("{}: {}", error.kind.as_str(), error.message);
+    on_event(RunEvent::Retrying {
+        attempt,
+        after,
+        error: &summary,
+    });
 }
 
 /// Polls execution futures concurrently in bounded chunks while forwarding any
@@ -1851,6 +2290,24 @@ async fn run_chunk(batch: &mut [PreparedCall]) {
 
 fn cancelled_result(call: &ToolCall) -> Part {
     Part::tool_result(call.id.clone(), "cancelled before execution", true)
+}
+
+/// A terminal declaration and a confirmed batch are both required. Keep
+/// provider refusals/limits distinct from a successful prose-only ending.
+fn incompatible_model_stop(stop: StopReason, has_calls: bool) -> Option<&'static str> {
+    match stop {
+        StopReason::ToolUse if has_calls => None,
+        StopReason::EndTurn | StopReason::StopSequence if !has_calls => None,
+        StopReason::MaxTokens => Some("The model reached its response length limit."),
+        StopReason::Refusal => Some("The model declined to complete the request."),
+        StopReason::ContentFilter => Some("The provider filtered the response."),
+        StopReason::Aborted => Some("The provider interrupted its response."),
+        StopReason::Error => Some("The provider did not complete the response."),
+        StopReason::ToolUse => Some("The provider did not confirm any complete tool calls."),
+        StopReason::EndTurn | StopReason::StopSequence => {
+            Some("The provider ended the response without authorizing tool dispatch.")
+        }
+    }
 }
 
 fn tool_calls(message: &Message) -> Vec<ToolCall> {

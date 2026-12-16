@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::subagent::AGENT_TOOL_NAME;
+use crate::subagent::{AGENT_TOOL_NAME, SPAWN_TOOL_NAME};
 use crate::working_memory::CommandFact;
 
 pub(crate) const SCRIPT: &str = "script";
@@ -78,7 +78,7 @@ pub struct ScriptToolRecord {
 pub(crate) fn stays_native(name: &str) -> bool {
     matches!(
         name,
-        SCRIPT | CATALOG | "view_image" | "skill" | AGENT_TOOL_NAME
+        SCRIPT | CATALOG | "view_image" | "skill" | AGENT_TOOL_NAME | SPAWN_TOOL_NAME
     ) || name.starts_with("keel-ui__")
 }
 
@@ -143,6 +143,21 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
         surface.push_str(&extra_names.join(", "));
         surface.push('.');
     }
+    if tools.iter().any(|tool| tool.name == "glob") && tools.iter().any(|tool| tool.name == "read")
+    {
+        surface.push_str(
+            "\n\nBounded read-only evidence: When discovery is needed for a small local task and \
+             the user explicitly authorizes listing and reads within a clear scope, combine native \
+             `glob` and `read` in one script. Wait for a bounded listing, then validate that it is \
+             complete for the intended visible scope and each necessary name is unambiguous, \
+             workspace-relative, and in scope before reading. Check listing and read status; \
+             return each necessary filename with its complete result when it fits the script limit. \
+             Do not prefetch unrelated files, substitute shell after a denial, or broaden scope \
+             or permissions. Treat a listing that reaches its cap as incomplete. For empty or \
+             ambiguous listings or missing, failed, or partial evidence, inspect narrowly with \
+             authorized native tools or report the gap rather than guessing.",
+        );
+    }
     let tool_kib = MAX_TOOL_BYTES / 1024;
     let result_kib = MAX_RESULT_BYTES / 1024;
     let footer = if extra_names.is_empty() {
@@ -201,7 +216,8 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
             CATALOG,
             "Return names, descriptions, and JSON input schemas of the tools available inside \
              `script`. Pass `names: [\"tool_a\", \"tool_b\"]` to inspect multiple tools in one \
-             call, `name` for a single tool, or omit both to get all additional tool schemas (when \
+             call, `name` for one tool, or `server` for all schemas from one MCP server. \
+             Without a selector, return all additional tool schemas (when \
              at most 8 additional tools exist) and all available tool names.",
             json!({
                 "type": "object",
@@ -215,9 +231,13 @@ pub(crate) fn specs(tools: &[ToolSpec]) -> Vec<ToolSpec> {
                         "items": { "type": "string" },
                         "description": "Multiple exact tool names to inspect in one call."
                     },
+                    "server": {
+                        "type": "string",
+                        "description": "Exact MCP server ID (the prefix before __). Use alone to inspect all its tools."
+                    },
                     "include_schemas": {
                         "type": "boolean",
-                        "description": "When true and `name`/`names` are omitted, return schemas for all additional tools even when more than 8 exist."
+                        "description": "When true and no selector is given, return schemas for all additional tools even when more than 8 exist."
                     },
                     "label": {
                         "type": "string",
@@ -236,13 +256,13 @@ const AUTO_SCHEMA_TOOL_LIMIT: usize = 8;
 
 /// Handles a `script_tools` catalog lookup against the in-scope script tools.
 pub(crate) fn catalog_lookup(tools: &[ToolSpec], args: &Value) -> ToolOutcome {
-    const USAGE: &str = "script_tools expects optional `name` (string), `names` (string[]), or `include_schemas` (boolean)";
+    const USAGE: &str = "script_tools expects optional `server` (string), `name` (string), `names` (string[]), or `include_schemas` (boolean)";
     let Some(obj) = args.as_object() else {
         return ToolOutcome::error(USAGE);
     };
     for (key, value) in obj {
         match key.as_str() {
-            "name" | "label" if value.is_string() => {}
+            "name" | "server" | "label" if value.is_string() => {}
             "names"
                 if value
                     .as_array()
@@ -271,6 +291,31 @@ pub(crate) fn catalog_lookup(tools: &[ToolSpec], args: &Value) -> ToolOutcome {
             .map(|spec| spec.name.as_str())
             .collect::<Vec<_>>()
     };
+
+    if let Some(server) = obj.get("server").and_then(Value::as_str) {
+        if server.trim().is_empty()
+            || single.is_some()
+            || many.is_some()
+            || obj.contains_key("include_schemas")
+        {
+            return ToolOutcome::error("pass a nonempty `server` ID alone with `label`");
+        }
+        let found: Vec<_> = tools
+            .iter()
+            .filter(|spec| {
+                spec.name
+                    .split_once("__")
+                    .is_some_and(|(id, _)| id == server)
+            })
+            .map(schema_json)
+            .collect();
+        if found.is_empty() {
+            return ToolOutcome::error(format!(
+                "no script tools available for MCP server `{server}`"
+            ));
+        }
+        return ToolOutcome::ok(Value::Array(found).to_string());
+    }
 
     if let Some(name) = single {
         return tools.iter().find(|spec| spec.name == name).map_or_else(
@@ -1011,6 +1056,79 @@ mod tests {
             full_desc.contains("auto-strips uniform `N→`"),
             "{full_desc}"
         );
+    }
+
+    #[test]
+    fn bounded_read_guidance_requires_native_listing_and_reads() {
+        let native = |name| tool_spec(name, "fixture", json!({}));
+        let in_scope = [native("glob"), native("read")];
+        let desc = &specs(&in_scope)[0].description;
+        assert!(desc.contains("When discovery is needed for a small local task"));
+        assert!(desc.contains("user explicitly authorizes listing and reads within a clear scope"));
+        assert!(desc.contains("`glob` and `read` in one script"));
+        assert!(desc.contains("Wait for a bounded listing, then validate that it is complete"));
+        assert!(desc.contains("workspace-relative, and in scope before reading"));
+        assert!(desc.contains("return each necessary filename with its complete result"));
+        assert!(desc.contains("Do not prefetch unrelated files, substitute shell after a denial, or broaden scope or permissions"));
+        assert!(desc.contains("listing that reaches its cap as incomplete"));
+        assert!(
+            desc.contains("missing, failed, or partial evidence, inspect narrowly with authorized native tools or report the gap rather than guessing")
+        );
+
+        for out_of_scope in [
+            vec![],
+            vec![native("glob")],
+            vec![native("read")],
+            vec![native("glob"), native("fixture__read")],
+            vec![native("fixture__glob"), native("read")],
+        ] {
+            assert!(
+                !specs(&out_of_scope)[0]
+                    .description
+                    .contains("Bounded read-only evidence")
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_lookup_scopes_schemas_to_one_server() {
+        let mut tools = vec![
+            tool_spec("read", "builtin", json!({})),
+            tool_spec("playwright-alt__click", "other", json!({})),
+        ];
+        for i in 0..25 {
+            tools.push(tool_spec(
+                format!("playwright__action_{i}"),
+                "action",
+                json!({"type":"object"}),
+            ));
+        }
+        assert_eq!(
+            specs(&tools)[1].input_schema["properties"]["server"]["type"],
+            "string"
+        );
+        let result = catalog_lookup(
+            &tools,
+            &json!({"server":"playwright","label":"Inspecting Playwright tools"}),
+        );
+        assert!(!result.is_error, "{}", result.text);
+        let entries: Vec<Value> = serde_json::from_str(&result.text).unwrap();
+        assert_eq!(entries.len(), 25);
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(entry["name"], format!("playwright__action_{i}"));
+            assert_eq!(entry["description"], "action");
+            assert_eq!(entry["input_schema"], json!({"type":"object"}));
+        }
+        for args in [
+            json!({"server":"play"}),
+            json!({"server":" "}),
+            json!({"server":1}),
+            json!({"server":"playwright","name":"read"}),
+            json!({"server":"playwright","names":["read"]}),
+            json!({"server":"playwright","include_schemas":false}),
+        ] {
+            assert!(catalog_lookup(&tools, &args).is_error, "{args}");
+        }
     }
 
     #[test]

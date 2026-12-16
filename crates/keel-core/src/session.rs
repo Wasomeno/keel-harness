@@ -4,15 +4,17 @@
 //! transcript against the target model, lower it into a request, stream the
 //! response, assemble one assistant message, record it.
 //!
-//! Retry policy lives here, not in the transport: after any output has arrived,
-//! replaying is a session decision. Context overflow is the one failure this
-//! layer handles itself: it compacts once and replays the same request.
+//! Standalone sessions keep the route's narrow pre-stream retry. The harness
+//! supplies one request allowance across transport and partial-stream failures.
+//! Context overflow can compact once and consume another primary request;
+//! the summary itself is a separate operation.
 
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
 
-use keel_llm_route::{Client, RetryPolicy, Route};
+use keel_llm_route::{Client, RetryPolicy, Route, client::HttpPhase};
 use keel_llm_types::{
     CachePolicy, Content, ErrorKind, LlmError, LlmEvent, Message, ReasoningEffort, RepairNote,
     ReplayTarget, Request, StopReason, ToolChoice, ToolSpec, Usage, repair_transcript,
@@ -22,13 +24,14 @@ use crate::assemble::Assembler;
 use crate::code_mode::ScriptToolRecord;
 use crate::compact::{
     COMPACTION_PROMPT, CompactionReason, CompactionStats, SUMMARY_MAX_OUTPUT_TOKENS,
-    SUMMARY_MIN_OUTPUT_TOKENS, compacted_view_with_budget, is_verbatim_user_message,
+    SUMMARY_MIN_OUTPUT_TOKENS, compacted_view_with_budget, is_verbatim_user_message, session_input,
     summary_message, summary_output_budget, user_message_budget, view_tokens,
 };
 use crate::instructions::ProjectInstructions;
 use crate::prompt::{DEFAULT_SYSTEM_PROMPT, default_working_rules, effective_system_prompt};
 use crate::store::{CompactionRecord, SubagentLogRecord};
 use crate::test_loop::{TestRun, TestStatus};
+use crate::timing::{TimingPhase, TimingProbe};
 use crate::tokens::{
     estimate_message_tokens, estimate_messages_tokens, estimate_request_input_tokens,
 };
@@ -84,6 +87,7 @@ pub struct Session {
     pub compaction_threshold: Option<u32>,
     pub retry: RetryPolicy,
     sink: Option<Arc<dyn SessionSink>>,
+    timing: Option<TimingProbe>,
     tool_output_previews: bool,
     /// Compactions since the caller last drained them, oldest first. A single
     /// step can produce two: a threshold compaction followed by an overflow
@@ -106,6 +110,61 @@ pub struct Session {
     /// Deterministic file/command facts observed from child calls inside
     /// `script` since the latest compaction.
     pending_script_facts: ObservedFacts,
+}
+
+/// State shared by every primary request for one logical model step. A tool
+/// result starts a new step and gets a fresh allowance. Summary requests are
+/// independent, and standalone Session callers keep their narrow route retry.
+#[derive(Default)]
+pub(crate) struct StepAttempts {
+    limit: Option<u32>,
+    pub attempts: u32,
+    compacted: bool,
+    recovered_overflow: bool,
+    input_committed: bool,
+}
+
+impl StepAttempts {
+    pub fn managed(policy: &RetryPolicy) -> Self {
+        Self {
+            limit: Some(policy.max_attempts.max(1)),
+            ..Self::default()
+        }
+    }
+
+    fn can_replay(&self) -> bool {
+        self.limit.is_none_or(|limit| self.attempts < limit)
+    }
+}
+
+pub(crate) enum StepEvent<'a> {
+    Model(&'a LlmEvent),
+    /// Observed after compaction succeeds and before the next primary request.
+    OverflowRetry {
+        attempt: u32,
+        error: &'a LlmError,
+    },
+}
+
+pub(crate) enum StepError {
+    /// The main request failed before opening a stream; ordinary retry applies.
+    Provider(LlmError),
+    /// Cancellation or a side operation failed. Do not retry the model step.
+    Other(LlmError),
+}
+
+impl StepError {
+    pub fn into_inner(self) -> LlmError {
+        match self {
+            Self::Provider(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<LlmError> for StepError {
+    fn from(error: LlmError) -> Self {
+        Self::Other(error)
+    }
 }
 
 #[derive(Debug)]
@@ -153,6 +212,7 @@ impl Session {
             compaction_threshold: None,
             retry: RetryPolicy::default(),
             sink: None,
+            timing: None,
             tool_output_previews: false,
             compactions: Vec::new(),
             compaction_usage: Usage::default(),
@@ -168,6 +228,18 @@ impl Session {
     pub fn with_sink(mut self, sink: Arc<dyn SessionSink>) -> Self {
         self.sink = Some(sink);
         self
+    }
+
+    /// Observe local execution boundaries without changing transcript or policy.
+    pub fn with_timing_probe(mut self, probe: TimingProbe) -> Self {
+        self.timing = Some(probe);
+        self
+    }
+
+    pub(crate) fn note_timing(&self, phase: TimingPhase) {
+        if let Some(probe) = &self.timing {
+            probe.record(phase);
+        }
     }
 
     /// Attaches or replaces the session sink in place.
@@ -446,71 +518,106 @@ impl Session {
     pub async fn step_streaming<F>(
         &mut self,
         input: Option<&str>,
-        on_event: F,
-    ) -> Result<StepOutcome, LlmError>
-    where
-        F: FnMut(&LlmEvent),
-    {
-        let cancel = tokio_util::sync::CancellationToken::new();
-        self.step_streaming_cancellable(input, &cancel, on_event)
-            .await
-    }
-
-    pub(crate) async fn step_streaming_cancellable<F>(
-        &mut self,
-        input: Option<&str>,
-        cancel: &tokio_util::sync::CancellationToken,
         mut on_event: F,
     ) -> Result<StepOutcome, LlmError>
     where
         F: FnMut(&LlmEvent),
     {
+        let cancel = CancellationToken::new();
+        self.step_streaming_cancellable(input, &cancel, &mut StepAttempts::default(), |event| {
+            if let StepEvent::Model(event) = event {
+                on_event(event);
+            }
+        })
+        .await
+        .map_err(StepError::into_inner)
+    }
+
+    pub(crate) async fn step_streaming_cancellable<F>(
+        &mut self,
+        input: Option<&str>,
+        cancel: &CancellationToken,
+        attempts: &mut StepAttempts,
+        mut on_event: F,
+    ) -> Result<StepOutcome, StepError>
+    where
+        F: FnMut(StepEvent<'_>),
+    {
         let mut pending = input
-            .filter(|text| !text.trim().is_empty())
-            .map(Message::user);
-        let mut overflow_retried = false;
-        let mut compacted_this_step = false;
+            .filter(|text| !attempts.input_committed && !text.trim().is_empty())
+            .map(session_input);
 
         loop {
             if cancel.is_cancelled() {
-                return Err(LlmError::new(ErrorKind::Aborted, "cancelled"));
+                return Err(LlmError::new(ErrorKind::Aborted, "cancelled").into());
             }
-            if !compacted_this_step && !overflow_retried && self.should_compact(pending.as_ref()) {
-                self.compact(CompactionReason::Threshold, pending.as_ref())
+            if !attempts.compacted
+                && !attempts.recovered_overflow
+                && self.should_compact(pending.as_ref())
+            {
+                self.compact(CompactionReason::Threshold, pending.as_ref(), cancel)
                     .await?;
-                compacted_this_step = true;
+                attempts.compacted = true;
             }
 
+            let mut timing = self.timing.as_ref().map(TimingProbe::request);
             let mut preview = self.history_with_working_memory();
             if let Some(message) = &pending {
                 preview.push(message.clone());
             }
             let repaired = repair_transcript(preview, &self.target);
             let request = self.request_for(repaired.messages);
+            let transport = timing.as_ref().map(|timing| {
+                timing.record(TimingPhase::RequestPrepared);
+                move |phase| timing.transport(phase)
+            });
+            let observer = transport
+                .as_ref()
+                .map(|record| record as &(dyn Fn(HttpPhase) + Send + Sync));
 
+            debug_assert!(attempts.can_replay());
             let stream_result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    return Err(LlmError::new(ErrorKind::Aborted, "cancelled"));
+                    return Err(LlmError::new(ErrorKind::Aborted, "cancelled").into());
                 }
-                result = self.client.stream_with_retry(&self.route, &request, &self.retry) => result,
+                result = async {
+                    if attempts.limit.is_some() {
+                        attempts.attempts += 1;
+                        self.client.stream_observed(&self.route, &request, observer).await
+                    } else {
+                        self.client.stream_with_retry_observed(&self.route, &request, &self.retry, observer).await
+                    }
+                } => result,
             };
             let mut stream = match stream_result {
                 Ok(stream) => stream,
-                Err(error) if error.kind == ErrorKind::ContextOverflow && !overflow_retried => {
-                    // Nothing was committed: the user input is still pending
-                    // and will be sent once after compaction.
-                    self.compact(CompactionReason::Overflow, pending.as_ref())
+                Err(error)
+                    if error.kind == ErrorKind::ContextOverflow
+                        && !attempts.recovered_overflow
+                        && attempts.can_replay() =>
+                {
+                    // Nothing new was committed by this request. A pending
+                    // user message stays pending during overflow recovery.
+                    drop(timing);
+                    self.compact(CompactionReason::Overflow, pending.as_ref(), cancel)
                         .await?;
-                    overflow_retried = true;
+                    attempts.recovered_overflow = true;
+                    if attempts.limit.is_some() && !cancel.is_cancelled() {
+                        on_event(StepEvent::OverflowRetry {
+                            attempt: attempts.attempts,
+                            error: &error,
+                        });
+                    }
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(StepError::Provider(error)),
             };
 
             // Commit user input only after the stream opens.
             if let Some(message) = pending.take() {
                 self.push_message(message);
+                attempts.input_committed = true;
             }
 
             let mut assembler = Assembler::new();
@@ -529,7 +636,10 @@ impl Session {
                 };
                 match event {
                     Ok(event) => {
-                        on_event(&event);
+                        if let Some(timing) = &mut timing {
+                            timing.event(&event);
+                        }
+                        on_event(StepEvent::Model(&event));
                         assembler.apply(event);
                         if cancel.is_cancelled() {
                             assembler.fail(LlmError::new(ErrorKind::Aborted, "cancelled"));
@@ -549,18 +659,27 @@ impl Session {
             let message = turn.into_message(&self.target.source());
 
             if !cancel.is_cancelled()
-                && error
+                && !attempts.recovered_overflow
+                && attempts.can_replay()
+                && let Some(error) = error
                     .as_ref()
-                    .is_some_and(|error| error.kind == ErrorKind::ContextOverflow)
-                && !overflow_retried
+                    .filter(|error| error.kind == ErrorKind::ContextOverflow)
             {
                 // The user input is already committed. Keep the failed turn in
                 // history, as the normal retry path does, but let compaction
                 // replace the view before the replay. The failed assistant
                 // turn is not copied into the view, so it is not duplicated.
                 self.push_message(message);
-                self.compact(CompactionReason::Overflow, None).await?;
-                overflow_retried = true;
+                drop(timing);
+                self.compact(CompactionReason::Overflow, None, cancel)
+                    .await?;
+                attempts.recovered_overflow = true;
+                if attempts.limit.is_some() && !cancel.is_cancelled() {
+                    on_event(StepEvent::OverflowRetry {
+                        attempt: attempts.attempts,
+                        error,
+                    });
+                }
                 continue;
             }
 
@@ -668,7 +787,9 @@ impl Session {
         &mut self,
         reason: CompactionReason,
         pending: Option<&Message>,
+        cancel: &CancellationToken,
     ) -> Result<CompactionStats, LlmError> {
+        let _timing = self.timing.as_ref().map(TimingProbe::compaction);
         let mut window = self.route.context_window;
         if window == 0 && reason != CompactionReason::Overflow {
             return Err(LlmError::new(
@@ -762,12 +883,24 @@ impl Session {
             request = request.system(system.clone());
         }
 
-        let mut stream = self
-            .client
-            .stream_with_retry(&self.route, &request, &self.retry)
-            .await?;
+        // This is a separate provider request, but it belongs to the same
+        // turn. Dropping the whole open future also interrupts retry backoff.
+        let mut stream = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(LlmError::new(ErrorKind::Aborted, "cancelled")),
+            result = self.client.stream_with_retry(&self.route, &request, &self.retry) => result?,
+        };
         let mut assembler = Assembler::new();
-        while let Some(event) = stream.next().await {
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    assembler.fail(LlmError::new(ErrorKind::Aborted, "cancelled"));
+                    break;
+                }
+                event = stream.next() => event,
+            };
+            let Some(event) = event else { break };
             match event {
                 Ok(event) => assembler.apply(event),
                 Err(error) => {
@@ -777,18 +910,27 @@ impl Session {
             }
         }
         let turn = assembler.finish();
-        // The summary request is billed as soon as it finishes, even when the
-        // compaction then fails. Recording it before the error checks keeps a
-        // truncated, empty, or unfit compaction visible to the caller's
-        // accounting instead of losing paid usage.
+        // Keep usage the provider has already reported, even when Stop, a
+        // truncated summary, or an unfit replacement prevents compaction.
         self.compaction_usage += turn.usage;
         if let Some(error) = turn.error.clone() {
             return Err(error);
         }
-        if turn.stop == StopReason::MaxTokens {
+        // A side request may return plausible prose and still report that it
+        // did not complete. Never checkpoint that text or a tool-use turn.
+        let incomplete = match turn.stop {
+            StopReason::EndTurn | StopReason::StopSequence => None,
+            StopReason::MaxTokens => Some("the summary was truncated at the output budget"),
+            StopReason::Refusal => Some("the provider refused to summarize the conversation"),
+            StopReason::ContentFilter => Some("the provider filtered the summary"),
+            StopReason::Aborted => Some("the provider stopped before the summary completed"),
+            StopReason::ToolUse => Some("the summary response requested tools"),
+            StopReason::Error => Some("the provider reported a summary failure"),
+        };
+        if let Some(reason) = incomplete {
             return Err(LlmError::new(
                 ErrorKind::InvalidRequest,
-                "cannot compact: the summary was truncated at the output budget",
+                format!("cannot compact: {reason}"),
             ));
         }
         let summary_usage = turn.usage;
@@ -923,6 +1065,11 @@ impl Session {
             working_memory: Some(memory.clone()),
             memory: Some(memory_stats),
         };
+        // This is the commit boundary. No awaits between this check and
+        // publishing the checkpoint and replacing the in-memory view.
+        if cancel.is_cancelled() {
+            return Err(LlmError::new(ErrorKind::Aborted, "cancelled"));
+        }
         if let Some(sink) = &self.sink {
             sink.compaction(&record);
         }

@@ -136,36 +136,7 @@ async fn holds_a_chunk_until_the_test_releases_it() {
     assert_eq!(stop, Some(StopReason::EndTurn));
 }
 
-#[tokio::test]
-async fn a_truncated_stream_is_closed_with_a_warning() {
-    let provider = FauxProvider::start(vec![Turn::sse(vec![text_frame("partial")])]).await;
-    let client = Client::new().unwrap();
-    let mut stream = client
-        .stream(&route(provider.url()), &request())
-        .await
-        .unwrap();
-
-    let mut text = String::new();
-    let mut stop = None;
-    let mut warnings = Vec::new();
-    while let Some(item) = stream.next().await {
-        match item.expect("a truncated stream is not an error") {
-            LlmEvent::TextDelta { delta, .. } => text.push_str(&delta),
-            LlmEvent::Done { stop: reason } => stop = Some(reason),
-            LlmEvent::Warning(warning) => warnings.push(warning),
-            _ => {}
-        }
-    }
-
-    assert_eq!(text, "partial");
-    assert_eq!(stop, Some(StopReason::EndTurn));
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("without a finish reason")),
-        "a truncated stream must warn: {warnings:?}"
-    );
-}
+// The terminal_contract protocol tests cover an unconfirmed EOF in memory.
 
 #[tokio::test]
 async fn dropped_cache_breakpoints_are_visible_warnings_at_stream_start() {

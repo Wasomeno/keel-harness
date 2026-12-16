@@ -9,7 +9,7 @@ use keel_tools::{Tool, ToolContext, ToolFuture, ToolLimits, ToolOutcome, tool_sp
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::subagent::catalog::WorkspaceIsolation;
+use crate::subagent::catalog::{SubagentDefinition, WorkspaceIsolation};
 use crate::subagent::{SubagentCatalog, SubagentRuntime};
 
 /// Tool name exposed to models and registries.
@@ -28,6 +28,10 @@ pub(crate) struct AgentCallArgs {
     pub isolation: Option<String>,
     #[serde(default)]
     pub max_turns: Option<usize>,
+    /// A fresh subagent from `spawn_subagents`: run this definition instead
+    /// of looking `agent` up in the catalog. Never read from model input.
+    #[serde(skip)]
+    pub fresh: Option<SubagentDefinition>,
 }
 
 /// The `agent` tool.

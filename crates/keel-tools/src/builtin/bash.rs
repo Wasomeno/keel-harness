@@ -94,6 +94,8 @@ impl Tool for BashTool {
         Box::pin(async move {
             match self.run(arguments, context).await {
                 Ok(outcome) => outcome,
+                // The process was already running and may have written data.
+                Err(error @ ToolError::Timeout { .. }) => ToolOutcome::unknown_effect(error),
                 Err(error) => error.into_outcome(),
             }
         })

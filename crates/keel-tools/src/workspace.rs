@@ -31,6 +31,7 @@ pub struct Workspace {
     #[cfg(unix)]
     root_dir: Arc<OwnedFd>,
     allow_external: bool,
+    observed_diffs: bool,
 }
 
 impl std::fmt::Debug for Workspace {
@@ -89,6 +90,7 @@ impl Workspace {
             #[cfg(unix)]
             root_dir,
             allow_external,
+            observed_diffs: false,
         })
     }
 
@@ -98,6 +100,17 @@ impl Workspace {
 
     pub fn allow_external(&self) -> bool {
         self.allow_external
+    }
+
+    /// Enable bounded, verified file-edit evidence for this scoped workspace.
+    /// File tools capture it only once the tool has actually been admitted.
+    pub fn with_observed_diffs(mut self) -> Self {
+        self.observed_diffs = !self.allow_external;
+        self
+    }
+
+    pub(crate) fn observes_diffs(&self) -> bool {
+        self.observed_diffs
     }
 
     pub fn relative(&self, path: &Path) -> String {
@@ -123,11 +136,48 @@ impl Workspace {
         #[cfg(unix)]
         {
             if !self.is_external_request(requested)? {
-                return self.open_relative(requested, OpenMode::Read);
+                return self.open_relative(requested, OpenMode::Read, false);
             }
         }
         let path = self.resolve_existing(requested)?;
         open_resolved_file(&path, requested, OpenMode::Read)
+    }
+
+    /// Open a patch target for inspection without waiting on a special file
+    /// if the path changed. The caller checks the open handle's file type.
+    pub(crate) fn open_patch_target(&self, requested: &str) -> Result<File, ToolError> {
+        #[cfg(unix)]
+        {
+            if !self.is_external_request(requested)? {
+                return self.open_relative(requested, OpenMode::Read, true);
+            }
+            use rustix::fs::{Mode, OFlags, open};
+            let path = self.resolve_existing(requested)?;
+            open(
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map(File::from)
+            .map_err(|error| open_error(error, requested, requested, &self.root, OpenMode::Read))
+        }
+        #[cfg(not(unix))]
+        self.open_existing(requested)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn open_bounded_directory(&self, requested: &str) -> Result<File, ToolError> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let components = self.components(requested)?;
+        if components.is_empty() {
+            return self.root_dir.try_clone().map(File::from)
+                .map_err(|_| ToolError::Io("could not reopen the workspace root".to_owned()));
+        }
+        let (parent, leaf) = self.open_parent(requested, &components, OpenMode::Read)?;
+        openat(&parent, &leaf, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty()).map(File::from)
+            .map_err(|error| open_error(error, requested, requested, &self.root, OpenMode::Read))
     }
 
     /// Open an existing file read-only for `edit`, with editing-specific
@@ -136,7 +186,7 @@ impl Workspace {
         #[cfg(unix)]
         {
             if !self.is_external_request(requested)? {
-                return self.open_relative(requested, OpenMode::Edit);
+                return self.open_relative(requested, OpenMode::Edit, false);
             }
         }
         let path = self.resolve_existing_as(requested, OpenMode::Edit)?;
@@ -502,7 +552,12 @@ impl Workspace {
     }
 
     #[cfg(unix)]
-    fn open_relative(&self, requested: &str, mode: OpenMode) -> Result<File, ToolError> {
+    fn open_relative(
+        &self,
+        requested: &str,
+        mode: OpenMode,
+        nonblocking: bool,
+    ) -> Result<File, ToolError> {
         use rustix::fs::{Mode, OFlags, openat};
 
         let components = self.components(requested)?;
@@ -517,13 +572,10 @@ impl Workspace {
 
         let (directory, target) = self.open_parent(requested, &components, mode)?;
         // Both callers read; the mode selects only the error wording.
-        let file = openat(
-            &directory,
-            &target,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| open_error(error, requested, requested, &self.root, mode))?;
+        let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        flags.set(OFlags::NONBLOCK, nonblocking);
+        let file = openat(&directory, &target, flags, Mode::empty())
+            .map_err(|error| open_error(error, requested, requested, &self.root, mode))?;
         Ok(File::from(file))
     }
 

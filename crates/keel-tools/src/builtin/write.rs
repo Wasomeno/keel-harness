@@ -50,14 +50,14 @@ impl Tool for WriteTool {
     fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             match write(arguments, context).await {
-                Ok(text) => ToolOutcome::ok(text),
+                Ok(outcome) => outcome,
                 Err(error) => error.into_outcome(),
             }
         })
     }
 }
 
-async fn write(arguments: Value, context: &ToolContext) -> Result<String, ToolError> {
+async fn write(arguments: Value, context: &ToolContext) -> Result<ToolOutcome, ToolError> {
     let arguments: WriteArguments = parse_arguments(arguments)?;
     let workspace = context.workspace.clone();
     let requested = arguments.path.clone();
@@ -73,18 +73,27 @@ async fn write(arguments: Value, context: &ToolContext) -> Result<String, ToolEr
         None => false,
     };
     let bytes = content.len();
-    tokio::task::spawn_blocking(move || workspace.write_file(&requested, content.as_bytes()))
-        .await
-        .map_err(|error| {
-            ToolError::Io(format!(
-                "could not write `{name}`: the blocking writer failed: {error}"
-            ))
-        })??;
+    let observed_file_change = tokio::task::spawn_blocking(move || {
+        let before = crate::artifact::snapshot(&workspace, &requested);
+        workspace.write_file(&requested, content.as_bytes())?;
+        Ok::<_, ToolError>(before.and_then(|before| {
+            crate::artifact::observe_change(&workspace, &requested, before.as_deref(), &content)
+        }))
+    })
+    .await
+    .map_err(|error| {
+        ToolError::Io(format!(
+            "could not write `{name}`: the blocking writer failed: {error}"
+        ))
+    })??;
 
     let note = if gutter_stripped {
         " (removed the read line-number gutter)"
     } else {
         ""
     };
-    Ok(format!("wrote {bytes} bytes to {name}{note}"))
+    Ok(ToolOutcome {
+        observed_file_change,
+        ..ToolOutcome::ok(format!("wrote {bytes} bytes to {name}{note}"))
+    })
 }

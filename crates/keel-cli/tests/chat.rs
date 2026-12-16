@@ -1574,8 +1574,8 @@ async fn budget_discipline_reports_a_premature_finish_with_counters() {
         .expect("run keel chat --budget-discipline");
 
     assert!(
-        output.status.success(),
-        "a premature finish is not an error unless --require-changes is set:\n{}",
+        !output.status.success(),
+        "a premature finish must not exit successfully:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1612,8 +1612,8 @@ async fn budget_discipline_with_expect_tests_rejects_an_unverified_mutation() {
         .expect("run keel chat --expect-tests");
 
     assert!(
-        output.status.success(),
-        "the file changed, so --require-changes is not involved:\n{}",
+        !output.status.success(),
+        "the file changed, but the requested verification did not run:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1673,8 +1673,8 @@ async fn budget_discipline_honours_a_stall_env_override() {
         .expect("run keel chat with a stall override");
 
     assert!(
-        output.status.success(),
-        "a stall is a stop, not a process error:\n{}",
+        !output.status.success(),
+        "a stall must not exit successfully:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);

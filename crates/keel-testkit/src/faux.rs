@@ -16,6 +16,7 @@ pub struct Turn {
     status: u16,
     headers: Vec<(String, String)>,
     body: Body,
+    header_gate: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Debug)]
@@ -36,6 +37,7 @@ impl Turn {
                 ("cache-control".to_owned(), "no-cache".to_owned()),
             ],
             body: Body::Sse(chunks.into_iter().collect()),
+            header_gate: None,
         }
     }
 
@@ -45,6 +47,7 @@ impl Turn {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: Body::Bytes(body.into().into_bytes()),
+            header_gate: None,
         }
     }
 
@@ -54,6 +57,7 @@ impl Turn {
             status,
             headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
             body: Body::Bytes(body.into().into_bytes()),
+            header_gate: None,
         }
     }
 
@@ -68,6 +72,7 @@ impl Turn {
             status,
             headers,
             body: Body::Bytes(body.into()),
+            header_gate: None,
         }
     }
 
@@ -78,7 +83,16 @@ impl Turn {
             status: 200,
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             body: Body::Stalled,
+            header_gate: None,
         }
+    }
+
+    /// Holds the entire response until released, after recording the request.
+    /// Dropping the sender closes the connection without a response.
+    pub fn with_gated_headers(mut self) -> (Self, oneshot::Sender<()>) {
+        let (sender, receiver) = oneshot::channel();
+        self.header_gate = Some(receiver);
+        (self, sender)
     }
 
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -429,6 +443,16 @@ pub(crate) async fn write_turn(
     turn: Turn,
     shutdown: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    if let Some(gate) = turn.header_gate {
+        tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            released = gate => {
+                if released.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let mut headers = turn.headers;
     headers.push(("connection".to_owned(), "close".to_owned()));
 

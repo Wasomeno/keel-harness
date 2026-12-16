@@ -865,3 +865,182 @@ async fn subagent_config_excluded_tools_strips_tools_from_children() {
     assert!(!child_tools.contains(&"bash".to_owned()));
     assert!(child_tools.contains(&"read".to_owned()));
 }
+
+// ── Fresh subagents (`spawn_subagents`) ─────────────────────────────────
+
+fn slow_answer(text: &str, delay: Duration) -> Turn {
+    let text = serde_json::to_string(text).unwrap();
+    Turn::sse(vec![
+        Chunk::text(format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{text}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\n"
+        ))
+        .with_delay(delay),
+        Chunk::text("data: [DONE]\n\n"),
+    ])
+}
+
+fn fresh_harness(url: &str, workspace: &Path) -> Harness {
+    let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+    let session = Session::new(route(url.to_owned()), client);
+    Harness::new(
+        session,
+        Arc::new(builtin::registry()),
+        Workspace::open(workspace).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::new(SubagentCatalog::empty()).with_fresh(true))
+}
+
+const TWO_BRIEFS: &str = r#"{"tasks":[
+    {"brief":"Summarize a.txt","title":"Read a"},
+    {"brief":"Summarize b.txt","title":"Read b"}]}"#;
+
+#[tokio::test]
+async fn fresh_subagents_run_in_parallel_with_a_fresh_context() {
+    let workspace = tempfile::tempdir().unwrap();
+    let delay = Duration::from_millis(400);
+    let provider = FauxProvider::start(vec![
+        tool_turn("call_1", "spawn_subagents", TWO_BRIEFS),
+        slow_answer("first result", delay),
+        slow_answer("second result", delay),
+        answer_turn("combined"),
+    ])
+    .await;
+    let mut harness = fresh_harness(provider.url(), workspace.path());
+
+    let mut started: Vec<(String, Option<String>, String)> = Vec::new();
+    let clock = std::time::Instant::now();
+    let outcome = harness
+        .run("look at both files", |event| {
+            if let RunEvent::Subagent(SubagentEvent::Started {
+                agent,
+                parent_call_id,
+                description,
+                ..
+            }) = event
+            {
+                started.push((agent.clone(), parent_call_id.clone(), description.clone()));
+            }
+        })
+        .await
+        .unwrap();
+    let elapsed = clock.elapsed();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.text(), "combined");
+    // Two 400 ms children in well under 800 ms: they ran side by side.
+    assert!(elapsed < Duration::from_millis(750), "took {elapsed:?}");
+
+    // Both are fresh subagents of the one call, titled as asked.
+    started.sort_by(|a, b| a.2.cmp(&b.2));
+    assert_eq!(started.len(), 2);
+    for (agent, parent, _) in &started {
+        assert_eq!(agent, "subagent");
+        assert_eq!(parent.as_deref(), Some("call_1"));
+    }
+    assert_eq!(started[0].2, "Read a");
+    assert_eq!(started[1].2, "Read b");
+
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].1);
+    assert!(results[0].0.starts_with("2 subagents finished (2 ok, 0 failed)."));
+    assert!(results[0].0.contains("first result") && results[0].0.contains("second result"));
+
+    let requests = provider.requests().await;
+    let parent_tools = tool_names_in_request(&requests[0].json());
+    assert!(parent_tools.contains(&"spawn_subagents".to_owned()), "{parent_tools:?}");
+    // An empty catalog with fresh subagents on: no persona `agent` tool.
+    assert!(!parent_tools.contains(&"agent".to_owned()), "{parent_tools:?}");
+    // No streamed `label` argument: the UI would draw it as a stray tool row
+    // next to the subagent rows.
+    let spawn_tool = requests[0].json()["tools"]
+        .as_array()
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|t| t["function"]["name"] == "spawn_subagents")
+                .cloned()
+        })
+        .expect("spawn_subagents is offered");
+    let props = &spawn_tool["function"]["parameters"]["properties"];
+    assert!(props["label"].is_null(), "{props}");
+    assert!(props["tasks"].is_object(), "{props}");
+    for child in &requests[1..3] {
+        let body = child.json();
+        let tools = tool_names_in_request(&body);
+        // Depth limit: subagents can't start subagents.
+        assert!(!tools.contains(&"spawn_subagents".to_owned()), "{tools:?}");
+        assert!(!tools.contains(&"agent".to_owned()), "{tools:?}");
+        // Fresh context: the generic subagent prompt and its brief, not the
+        // parent's conversation.
+        let text = body.to_string();
+        assert!(text.contains("You have no other role"));
+        assert!(text.contains("2 subagents were started together"));
+        assert!(text.contains("Summarize a.txt") ^ text.contains("Summarize b.txt"));
+        assert!(!text.contains("look at both files"));
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_parent_cascades_to_every_fresh_subagent() {
+    let workspace = tempfile::tempdir().unwrap();
+    let long = Duration::from_secs(10);
+    let provider = FauxProvider::start(vec![
+        tool_turn("call_1", "spawn_subagents", TWO_BRIEFS),
+        slow_answer("never", long),
+        slow_answer("never", long),
+    ])
+    .await;
+    let mut harness = fresh_harness(provider.url(), workspace.path());
+    let cancel = harness.cancellation_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+    });
+    let clock = std::time::Instant::now();
+    let outcome = harness.run("fan out", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::Cancelled);
+    assert!(clock.elapsed() < Duration::from_secs(5));
+    let results = tool_results(&harness);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1, "{}", results[0].0);
+}
+
+#[tokio::test]
+async fn one_fresh_subagent_can_be_stopped_alone() {
+    let workspace = tempfile::tempdir().unwrap();
+    let delay = Duration::from_millis(900);
+    let provider = Arc::new(
+        FauxProvider::start(vec![
+            tool_turn("call_1", "spawn_subagents", TWO_BRIEFS),
+            slow_answer("sibling result", delay),
+            slow_answer("sibling result", delay),
+            answer_turn("done"),
+        ])
+        .await,
+    );
+    let seen = Arc::clone(&provider);
+    let mut harness = fresh_harness(provider.url(), workspace.path());
+    let stopper = harness.subagent_stopper().expect("subagents are on");
+    let watcher = stopper.clone();
+    let stopped = tokio::spawn(async move {
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let running = watcher.running();
+            // Both children have asked the model, so each took its turn.
+            if running.len() == 2 && seen.requests().await.len() >= 3 {
+                return watcher.stop(&running[0]);
+            }
+        }
+        false
+    });
+    let outcome = harness.run("fan out", |_| {}).await.unwrap();
+    assert!(stopped.await.unwrap(), "both subagents should have been running");
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.text(), "done");
+    let results = tool_results(&harness);
+    assert!(results[0].0.starts_with("2 subagents finished (1 ok, 1 failed)."), "{}", results[0].0);
+    assert!(results[0].0.contains("sibling result"));
+    assert!(stopper.running().is_empty());
+    assert!(!stopper.stop("sa-missing"));
+}

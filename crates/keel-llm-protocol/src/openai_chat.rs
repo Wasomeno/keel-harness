@@ -341,7 +341,8 @@ struct OpenAiChatDecoder {
     tools: BTreeMap<String, ToolBuf>,
     usage: Usage,
     stop: Option<StopReason>,
-    saw_stop: bool,
+    saw_refusal: bool,
+    done: bool,
 }
 
 impl OpenAiChatDecoder {
@@ -354,7 +355,8 @@ impl OpenAiChatDecoder {
             tools: BTreeMap::new(),
             usage: Usage::default(),
             stop: None,
-            saw_stop: false,
+            saw_refusal: false,
+            done: false,
         }
     }
 
@@ -386,11 +388,16 @@ impl OpenAiChatDecoder {
 impl StreamDecoder for OpenAiChatDecoder {
     fn frame(&mut self, data: &str) -> Result<Vec<LlmEvent>, LlmError> {
         let data = data.trim();
-        if data.is_empty() {
+        if data.is_empty() || self.done {
             return Ok(Vec::new());
         }
         if data == "[DONE]" {
-            return Ok(Vec::new());
+            // Some gateways send a sentinel without a finish reason for
+            // text-only turns. This does not authorize buffered tool calls.
+            if self.stop.is_none() && self.started && self.tools.is_empty() {
+                self.stop = Some(StopReason::EndTurn);
+            }
+            return self.finish();
         }
 
         let value = parse_frame("openai-chat", data)?;
@@ -431,18 +438,31 @@ impl StreamDecoder for OpenAiChatDecoder {
 
         if let Some(choices) = value.get("choices").and_then(Value::as_array) {
             for choice in choices {
+                // Requests ask for one choice. Deltas and its terminal
+                // disposition may not be merged with another choice.
+                if choice.get("index").and_then(Value::as_u64).unwrap_or(0) != 0 {
+                    continue;
+                }
                 if let Some(delta) = choice.get("delta") {
-                    if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                        if !content.is_empty() {
-                            let slot = self.text_slot();
-                            if let Some(buf) = self.text.as_mut() {
-                                buf.text.push_str(content);
-                            }
-                            events.push(LlmEvent::TextDelta {
-                                index: slot,
-                                delta: content.to_owned(),
-                            });
+                    let refusal = delta
+                        .get("refusal")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty());
+                    self.saw_refusal |= refusal.is_some();
+                    if let Some(content) = delta
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .or(refusal)
+                    {
+                        let slot = self.text_slot();
+                        if let Some(buf) = self.text.as_mut() {
+                            buf.text.push_str(content);
                         }
+                        events.push(LlmEvent::TextDelta {
+                            index: slot,
+                            delta: content.to_owned(),
+                        });
                     }
 
                     let reasoning = delta
@@ -521,8 +541,12 @@ impl StreamDecoder for OpenAiChatDecoder {
                 }
 
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                    self.stop = Some(map_stop(reason));
-                    self.saw_stop = true;
+                    let stop = map_stop(reason);
+                    self.stop = Some(if self.stop.is_some_and(|prior| prior != stop) {
+                        StopReason::Error
+                    } else {
+                        stop
+                    });
                 }
             }
         }
@@ -531,6 +555,10 @@ impl StreamDecoder for OpenAiChatDecoder {
     }
 
     fn finish(&mut self) -> Result<Vec<LlmEvent>, LlmError> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        self.done = true;
         let mut events = Vec::new();
 
         if let Some(buf) = self.text.take() {
@@ -552,42 +580,57 @@ impl StreamDecoder for OpenAiChatDecoder {
             }
         }
 
-        let mut had_tools = false;
-        let mut tools: Vec<ToolBuf> = std::mem::take(&mut self.tools).into_values().collect();
-        tools.sort_by_key(|tool| tool.slot);
-        for tool in tools {
-            had_tools = true;
-            events.push(LlmEvent::ToolInputEnd {
-                index: tool.slot,
-                call_id: tool.id.clone(),
-                arguments: tool.args.clone(),
-            });
-            events.push(LlmEvent::ToolCall {
-                index: tool.slot,
-                call: ToolCall {
-                    id: tool.id,
-                    name: tool.name,
-                    arguments: tool.args,
-                },
-            });
-        }
-
         events.push(LlmEvent::Usage(self.usage));
-        if !self.saw_stop {
-            events.push(LlmEvent::Warning(
-                "openai-chat: stream ended without a finish reason; treated as a completed turn"
-                    .to_owned(),
-            ));
+        let mut stop = match self.stop {
+            Some(StopReason::Error) => {
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::InvalidRequest,
+                    "openai-chat: unrecognized finish reason",
+                )));
+                return Ok(events);
+            }
+            Some(StopReason::EndTurn | StopReason::ToolUse) if self.saw_refusal => {
+                StopReason::Refusal
+            }
+            Some(stop) => stop,
+            None => {
+                self.tools.clear();
+                events.push(LlmEvent::Error(LlmError::new(
+                    ErrorKind::Network,
+                    "openai-chat: stream ended without a confirmed finish",
+                )));
+                return Ok(events);
+            }
+        };
+
+        let mut tools: Vec<ToolBuf> = std::mem::take(&mut self.tools).into_values().collect();
+        if stop == StopReason::ToolUse && tools.is_empty() {
+            events.push(LlmEvent::Error(LlmError::new(
+                ErrorKind::Network,
+                "openai-chat: tool finish signal arrived without a tool call",
+            )));
+            return Ok(events);
         }
-        let mut stop = self.stop.unwrap_or(if had_tools {
-            StopReason::ToolUse
-        } else {
-            StopReason::EndTurn
-        });
-        // A turn that produced tool calls is a tool-use turn even when the
-        // provider labelled it `stop`.
-        if had_tools && stop == StopReason::EndTurn {
+        if matches!(stop, StopReason::ToolUse | StopReason::EndTurn) && !tools.is_empty() {
+            // Some compatible providers label a complete tool turn "stop".
+            // Length, filter and cancellation never promote collected calls.
             stop = StopReason::ToolUse;
+            tools.sort_by_key(|tool| tool.slot);
+            for tool in tools {
+                events.push(LlmEvent::ToolInputEnd {
+                    index: tool.slot,
+                    call_id: tool.id.clone(),
+                    arguments: tool.args.clone(),
+                });
+                events.push(LlmEvent::ToolCall {
+                    index: tool.slot,
+                    call: ToolCall {
+                        id: tool.id,
+                        name: tool.name,
+                        arguments: tool.args,
+                    },
+                });
+            }
         }
         events.push(LlmEvent::Done { stop });
         Ok(events)
@@ -623,7 +666,9 @@ fn map_stop(reason: &str) -> StopReason {
         "length" => StopReason::MaxTokens,
         "tool_calls" | "function_call" => StopReason::ToolUse,
         "content_filter" => StopReason::ContentFilter,
-        _ => StopReason::EndTurn,
+        "stop" => StopReason::EndTurn,
+        "cancelled" | "canceled" => StopReason::Aborted,
+        _ => StopReason::Error,
     }
 }
 

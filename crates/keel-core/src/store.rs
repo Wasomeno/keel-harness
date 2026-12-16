@@ -10,7 +10,7 @@
 //! asks for a log.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind as IoErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind as IoErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -336,7 +336,7 @@ fn ensure_private_file(file: &File) -> std::io::Result<()> {
 }
 
 /// Opens a session log without following a symlink at `path`, refusing
-/// non-regular files and enforcing mode 0600 when creating or appending.
+/// non-regular files. Writers enforce mode 0600 before modifying the file.
 fn open_no_follow(path: &Path, create: bool, append: bool, read: bool) -> Result<File, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -350,7 +350,13 @@ fn open_no_follow(path: &Path, create: bool, append: bool, read: bool) -> Result
     }
 
     let mut options = OpenOptions::new();
-    options.read(read).append(append).create(create);
+    options.read(read).create(create);
+    // Windows append handles are not guaranteed to permit truncation for
+    // repair. The writable handle seeks under the cooperating writer lock.
+    #[cfg(windows)]
+    options.write(append);
+    #[cfg(not(windows))]
+    options.append(append);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -373,11 +379,21 @@ fn open_no_follow(path: &Path, create: bool, append: bool, read: bool) -> Result
     if !metadata.is_file() {
         return Err(not_a_file(path, &metadata));
     }
-    #[cfg(unix)]
-    if append {
-        ensure_private_file(&file).map_err(|error| io(path, error))?;
-    }
     Ok(file)
+}
+
+/// Serialize cooperating appenders with recovery on this exact descriptor.
+/// A separate file open after inspection could observe a different log.
+fn with_write_lock<T>(
+    file: &mut File,
+    path: &Path,
+    operation: impl FnOnce(&mut File) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    file.try_lock()
+        .map_err(|error| io(path, std::io::Error::from(error)))?;
+    let result = operation(file);
+    let unlock = file.unlock().map_err(|error| io(path, error));
+    result.and_then(|value| unlock.map(|()| value))
 }
 
 /// The file that holds one session.
@@ -405,7 +421,9 @@ impl SessionLog {
     pub fn create(directory: &Path, meta: &SessionMeta) -> Result<Self, StoreError> {
         ensure_directory(directory)?;
         let path = directory.join(format!("{}.{HEADER_EXTENSION}", meta.id));
-        let file = open_no_follow(&path, true, true, false)?;
+        let file = open_no_follow(&path, true, true, true)?;
+        #[cfg(unix)]
+        ensure_private_file(&file).map_err(|error| io(&path, error))?;
         let log = Self {
             path: path.clone(),
             file: Mutex::new(file),
@@ -433,8 +451,22 @@ impl SessionLog {
         id: &str,
     ) -> Result<(Self, SessionMeta, Vec<Message>, Option<WorkingMemory>), StoreError> {
         let path = path_for(directory, id);
-        let stored = read_state(&path)?;
-        let file = open_no_follow(&path, false, true, false)?;
+        let mut file = open_no_follow(&path, false, true, true)?;
+        let stored = with_write_lock(&mut file, &path, |file| {
+            let stored = read_state_from(&path, &*file)?;
+            #[cfg(unix)]
+            ensure_private_file(file).map_err(|error| io(&path, error))?;
+            match stored.tail {
+                LogTail::Complete => return Ok(stored),
+                LogTail::MissingNewline => file
+                    .seek(SeekFrom::End(0))
+                    .and_then(|_| file.write_all(b"\n")),
+                LogTail::TornAt(offset) => file.set_len(offset),
+            }
+            .and_then(|()| file.sync_data())
+            .map_err(|error| io(&path, error))?;
+            Ok(stored)
+        })?;
         let log = Self {
             path,
             file: Mutex::new(file),
@@ -535,10 +567,37 @@ impl SessionLog {
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Flush per record: a crash then loses only the turn in flight.
-        file.write_all(line.as_bytes())
-            .and_then(|()| file.flush())
-            .map_err(|error| io(&self.path, error))
+        with_write_lock(&mut file, &self.path, |file| {
+            let previous_len = file
+                .seek(SeekFrom::End(0))
+                .map_err(|error| io(&self.path, error))?;
+            // Another already-open writer may have died after its last
+            // append was interrupted. Refuse to join a new record to those
+            // bytes; reopening can inspect and repair the tail safely.
+            if previous_len > 0 {
+                let mut last = [0];
+                file.seek(SeekFrom::End(-1))
+                    .and_then(|_| file.read_exact(&mut last))
+                    .map_err(|error| io(&self.path, error))?;
+                if last[0] != b'\n' {
+                    return Err(io(
+                        &self.path,
+                        std::io::Error::new(
+                            IoErrorKind::InvalidData,
+                            "the session log has an incomplete tail; reopen it before appending",
+                        ),
+                    ));
+                }
+            }
+            if let Err(error) = file.write_all(line.as_bytes()) {
+                // A failed append can still write a prefix. Keep it from
+                // corrupting the next record if this writer remains open.
+                file.set_len(previous_len)
+                    .map_err(|error| io(&self.path, error))?;
+                return Err(io(&self.path, error));
+            }
+            file.flush().map_err(|error| io(&self.path, error))
+        })
     }
 
     fn lock_failure(&self) -> MutexGuard<'_, Option<String>> {
@@ -630,7 +689,12 @@ pub fn read_tool_output(path: &Path, id: &str) -> Result<Option<String>, StoreEr
         let line = line.map_err(|error| io(path, error))?;
         if let Ok(Record::Message { message, .. }) = serde_json::from_str::<Record>(&line) {
             for part in message.parts {
-                if let Content::ToolResult { call_id, output: result, .. } = part.content {
+                if let Content::ToolResult {
+                    call_id,
+                    output: result,
+                    ..
+                } = part.content
+                {
                     if call_id.as_str() == id {
                         output = Some(result);
                     }
@@ -657,71 +721,121 @@ struct StoredLog {
     working_memory: Option<WorkingMemory>,
     bash_cwd: Option<PathBuf>,
     pending_script_facts: ObservedFacts,
+    tail: LogTail,
+}
+
+enum LogTail {
+    Complete,
+    MissingNewline,
+    TornAt(u64),
 }
 
 fn read_state(path: &Path) -> Result<StoredLog, StoreError> {
     let file = open_no_follow(path, false, false, true)?;
-    let lines: Vec<String> = BufReader::new(file)
-        .lines()
-        .collect::<Result<_, _>>()
-        .map_err(|error| io(path, error))?;
-    let numbered: Vec<(usize, &String)> = lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| (index + 1, line))
-        .filter(|(_, line)| !line.trim().is_empty())
-        .collect();
+    read_state_from(path, &file)
+}
 
-    let Some((_, header)) = numbered.first() else {
-        return Err(StoreError::MissingHeader {
-            path: path.to_path_buf(),
-        });
-    };
-    let Record::Meta(meta) =
-        serde_json::from_str::<Record>(header).map_err(|source| StoreError::Json {
-            path: path.to_path_buf(),
-            line: 1,
-            source,
-        })?
-    else {
-        return Err(StoreError::MissingHeader {
-            path: path.to_path_buf(),
-        });
-    };
-    if meta.version > LOG_VERSION {
-        return Err(StoreError::Version {
-            path: path.to_path_buf(),
-            version: meta.version,
-            expected: LOG_VERSION,
-        });
-    }
-
-    let last = numbered.last().map(|(line, _)| *line);
+fn read_state_from(path: &Path, file: &File) -> Result<StoredLog, StoreError> {
+    let mut reader = BufReader::new(file);
+    let mut meta = None;
     let mut messages = Vec::new();
     let mut working_memory = None;
     let mut bash_cwd = None;
     let mut pending_script_facts = ObservedFacts::default();
-    for (line, text) in numbered.iter().skip(1) {
-        match serde_json::from_str::<Record>(text) {
-            Ok(Record::Message { message, .. }) => messages.push(message),
-            // A compaction record replaces everything before it. Messages
-            // after it append to that view, so the result is the latest
-            // compaction plus the messages that followed.
-            Ok(Record::Compaction {
+    let mut tail = LogTail::Complete;
+    let mut bytes = Vec::new();
+    let mut offset = 0u64;
+    let mut line = 0usize;
+    loop {
+        bytes.clear();
+        let count = reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(|error| io(path, error))?;
+        if count == 0 {
+            break;
+        }
+        let line_start = offset;
+        offset += count as u64;
+        line += 1;
+        let terminated = bytes.ends_with(b"\n");
+        if !terminated {
+            // If the record is already complete, add the delimiter on write
+            // rather than losing useful data. Readers do not change the file.
+            tail = LogTail::MissingNewline;
+        }
+
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(error)
+                if meta.is_some()
+                    && !terminated
+                    && error.error_len().is_none()
+                    && serde_json::from_slice::<Record>(&bytes[..error.valid_up_to()])
+                        .is_err_and(|json| json.is_eof()) =>
+            {
+                // The process can die partway through a multibyte character.
+                tail = LogTail::TornAt(line_start);
+                break;
+            }
+            Err(error) => {
+                return Err(io(
+                    path,
+                    std::io::Error::new(IoErrorKind::InvalidData, error),
+                ));
+            }
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let record = match serde_json::from_str::<Record>(text) {
+            Ok(record) => record,
+            // Only incomplete JSON at un-delimited EOF is recoverable.
+            // Invalid complete records and unknown schema stay untouched.
+            Err(error) if meta.is_some() && !terminated && error.is_eof() => {
+                tail = LogTail::TornAt(line_start);
+                break;
+            }
+            Err(source) => {
+                return Err(StoreError::Json {
+                    path: path.to_path_buf(),
+                    line,
+                    source,
+                });
+            }
+        };
+        if meta.is_none() {
+            let Record::Meta(header) = record else {
+                return Err(StoreError::MissingHeader {
+                    path: path.to_path_buf(),
+                });
+            };
+            if header.version > LOG_VERSION {
+                return Err(StoreError::Version {
+                    path: path.to_path_buf(),
+                    version: header.version,
+                    expected: LOG_VERSION,
+                });
+            }
+            meta = Some(header);
+            continue;
+        }
+
+        match record {
+            Record::Message { message, .. } => messages.push(message),
+            // Compaction replaces the view; later records append to it.
+            Record::Compaction {
                 summary,
                 messages: view,
                 working_memory: memory,
                 ..
-            }) => {
+            } => {
                 messages = if view.is_empty() { vec![summary] } else { view };
                 working_memory = memory.map(|memory| *memory);
                 pending_script_facts.clear();
             }
-            // Auxiliary state, not history.
-            Ok(Record::TestStatus { .. }) => {}
-            Ok(Record::BashCwd { cwd, .. }) => bash_cwd = Some(PathBuf::from(cwd)),
-            Ok(Record::Subagent { .. }) => {}
-            Ok(Record::ScriptTool { record, .. }) => {
+            Record::TestStatus { .. } | Record::Subagent { .. } => {}
+            Record::BashCwd { cwd, .. } => bash_cwd = Some(PathBuf::from(cwd)),
+            Record::ScriptTool { record, .. } => {
                 if !record.files.is_empty() || record.command.is_some() {
                     pending_script_facts.merge(&ObservedFacts {
                         files: record.files,
@@ -729,34 +843,25 @@ fn read_state(path: &Path) -> Result<StoredLog, StoreError> {
                     });
                 }
             }
-            Ok(Record::Meta(_)) => {
+            Record::Meta(_) => {
                 return Err(StoreError::Json {
                     path: path.to_path_buf(),
-                    line: *line,
+                    line,
                     source: serde_json::Error::io(std::io::Error::other("a second session header")),
-                });
-            }
-            // A crash can leave a half-written final line. Anything earlier is
-            // real corruption and is reported.
-            Err(error) => {
-                if Some(*line) == last {
-                    break;
-                }
-                return Err(StoreError::Json {
-                    path: path.to_path_buf(),
-                    line: *line,
-                    source: error,
                 });
             }
         }
     }
 
     Ok(StoredLog {
-        meta,
+        meta: meta.ok_or_else(|| StoreError::MissingHeader {
+            path: path.to_path_buf(),
+        })?,
         messages,
         working_memory,
         bash_cwd,
         pending_script_facts,
+        tail,
     })
 }
 
@@ -1028,23 +1133,176 @@ mod tests {
         assert_eq!(reopened.bash_cwd(), None);
     }
 
-    #[test]
-    fn a_half_written_last_line_is_dropped() {
+    fn verify_torn_tail_reopens_then_appends(tail: &[u8]) {
         let directory = tempfile::tempdir().expect("temp dir");
-        let log = SessionLog::create(directory.path(), &meta("0000000002-bb00")).expect("create");
+        let id = "0000000002-bb00";
+        let log = SessionLog::create(directory.path(), &meta(id)).expect("create");
         log.append(&Message::user("kept")).expect("append");
+        let path = log.path().to_path_buf();
+        drop(log);
+        let before = fs::read(&path).unwrap();
+        let damaged = [before.as_slice(), tail].concat();
+        fs::write(&path, &damaged).unwrap();
 
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(log.path())
-            .expect("open");
-        file.write_all(br#"{"type":"message","at":1,"message":{"rol"#)
-            .expect("write a torn line");
-        drop(file);
-
-        let (_, messages) = read(log.path()).expect("a torn tail is not an error");
+        let (_, messages) = read(&path).expect("a torn tail doesn't hide the valid prefix");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "kept");
+        assert_eq!(fs::read(&path).unwrap(), damaged, "read is non-mutating");
+
+        let (writer, _, recovered) = SessionLog::open(directory.path(), id).expect("resume");
+        assert_eq!(recovered, messages);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            before,
+            "repair leaves valid bytes intact"
+        );
+        writer.append(&Message::user("first after")).unwrap();
+        writer.append(&Message::user("second after")).unwrap();
+        drop(writer);
+
+        let (_, _, recovered) = SessionLog::open(directory.path(), id).expect("resume again");
+        let labels: Vec<_> = recovered.iter().map(Message::text).collect();
+        assert_eq!(labels, ["kept", "first after", "second after"]);
+    }
+
+    #[test]
+    fn a_torn_json_tail_is_repaired_before_reopen_appends() {
+        verify_torn_tail_reopens_then_appends(br#"{"type":"message","at":1,"message":{"rol"#);
+    }
+
+    #[test]
+    fn a_torn_utf8_tail_is_repaired_before_reopen_appends() {
+        let record = serde_json::to_vec(&Record::Message {
+            at: 1,
+            message: Message::user("fixture \u{1f4d3}"),
+        })
+        .unwrap();
+        let first_byte = record.iter().position(|byte| *byte >= 0x80).unwrap();
+        verify_torn_tail_reopens_then_appends(&record[..first_byte + 2]);
+    }
+
+    #[test]
+    fn locked_log_recovery_fails_without_waiting_or_changing_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = "busy-log";
+        let log = SessionLog::create(directory.path(), &meta(id)).unwrap();
+        log.append(&Message::user("kept")).unwrap();
+        let path = log.path().to_path_buf();
+        drop(log);
+        let before = fs::read(&path).unwrap();
+        let damaged = [before.as_slice(), b"{"].concat();
+        fs::write(&path, &damaged).unwrap();
+
+        let lock = open_no_follow(&path, false, true, true).unwrap();
+        lock.try_lock().unwrap();
+        let error = SessionLog::open(directory.path(), id).expect_err("busy log");
+        assert!(
+            matches!(error, StoreError::Io { source, .. } if source.kind() == IoErrorKind::WouldBlock)
+        );
+        // Windows may deny reads by other handles while the file is locked.
+        lock.unlock().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+
+        SessionLog::open(directory.path(), id).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_existing_writer_refuses_to_append_over_a_torn_tail() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = "already-open-log";
+        let log = SessionLog::create(directory.path(), &meta(id)).unwrap();
+        log.append(&Message::user("kept")).unwrap();
+        let before = fs::read(log.path()).unwrap();
+        let damaged = [before.as_slice(), b"{"].concat();
+        fs::write(log.path(), &damaged).unwrap();
+        assert!(log.append(&Message::user("not yet")).is_err());
+        assert_eq!(fs::read(log.path()).unwrap(), damaged);
+
+        let _reopened = SessionLog::open(directory.path(), id).unwrap();
+        log.append(&Message::user("after recovery")).unwrap();
+        let (_, messages) = read(log.path()).unwrap();
+        assert_eq!(
+            messages.iter().map(Message::text).collect::<Vec<_>>(),
+            ["kept", "after recovery"]
+        );
+    }
+
+    #[test]
+    fn complete_unterminated_record_is_preserved_before_reopen_appends() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = "unterminated-record";
+        let log = SessionLog::create(directory.path(), &meta(id)).unwrap();
+        log.append(&Message::user("complete")).unwrap();
+        let path = log.path().to_path_buf();
+        drop(log);
+
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, bytes.strip_suffix(b"\n").unwrap()).unwrap();
+        let (writer, _, messages) = SessionLog::open(directory.path(), id).unwrap();
+        assert_eq!(messages[0].text(), "complete");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "only the delimiter was restored"
+        );
+        writer.append(&Message::user("next")).unwrap();
+        let (_, messages) = read(&path).unwrap();
+        assert_eq!(
+            messages.iter().map(Message::text).collect::<Vec<_>>(),
+            ["complete", "next"]
+        );
+    }
+
+    #[test]
+    fn non_torn_corruption_never_truncates_the_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = "non-torn-corruption";
+        let log = SessionLog::create(directory.path(), &meta(id)).unwrap();
+        log.append(&Message::user("kept")).unwrap();
+        let path = log.path().to_path_buf();
+        drop(log);
+        let before = fs::read(&path).unwrap();
+        let after = serde_json::to_vec(&Record::Message {
+            at: 1,
+            message: Message::user("valid data after corruption"),
+        })
+        .unwrap();
+        let interior = [b"{\n".as_slice(), &after, b"\n"].concat();
+
+        for tail in [
+            interior.as_slice(),
+            b"{\n",
+            b"{ invalid",
+            br#"{"type":"future_record"}"#,
+            b"\xff",
+        ] {
+            let bytes = [before.as_slice(), tail].concat();
+            fs::write(&path, &bytes).unwrap();
+            assert!(SessionLog::open(directory.path(), id).is_err(), "{tail:?}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn future_versions_and_torn_headers_are_not_repaired_as_tails() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = "future-or-header";
+        let path = path_for(directory.path(), id);
+        let mut future = meta(id);
+        future.version = LOG_VERSION + 1;
+        let header = serde_json::to_vec(&Record::Meta(future)).unwrap();
+        let future_with_tail = [header.as_slice(), b"\n{"].concat();
+        fs::write(&path, &future_with_tail).unwrap();
+        assert!(matches!(
+            SessionLog::open(directory.path(), id),
+            Err(StoreError::Version { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), future_with_tail);
+        let torn_header = &header[..10];
+        fs::write(&path, torn_header).unwrap();
+        assert!(SessionLog::open(directory.path(), id).is_err());
+        assert_eq!(fs::read(&path).unwrap(), torn_header);
     }
 
     #[test]
