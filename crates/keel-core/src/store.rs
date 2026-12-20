@@ -350,7 +350,9 @@ fn open_no_follow(path: &Path, create: bool, append: bool, read: bool) -> Result
     }
 
     let mut options = OpenOptions::new();
-    options.read(read).create(create);
+    // Creation writes a header and must never append it to an existing log.
+    // Opening/resuming is a separate path that validates the existing header.
+    options.read(read).create_new(create);
     // Windows append handles are not guaranteed to permit truncation for
     // repair. The writable handle seeks under the cooperating writer lock.
     #[cfg(windows)]
@@ -1050,6 +1052,19 @@ mod tests {
         assert_eq!(messages[0].text(), "hello");
         assert_eq!(messages[1].text(), "hi");
         assert_eq!(log.failure(), None);
+    }
+
+    #[test]
+    fn a_second_create_preserves_the_first_log_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = meta("sa-001");
+        let log = SessionLog::create(dir.path(), &header).unwrap();
+        log.append(&Message::user("legacy history")).unwrap();
+        let original = fs::read(log.path()).unwrap();
+        let err = SessionLog::create(dir.path(), &header).expect_err("exclusive create");
+        assert!(matches!(err, StoreError::Io { source, .. } if source.kind() == IoErrorKind::AlreadyExists));
+        assert_eq!(fs::read(log.path()).unwrap(), original);
+        assert_eq!(SessionLog::open_with_state(dir.path(), &header.id).unwrap().2.len(), 1);
     }
 
     #[test]

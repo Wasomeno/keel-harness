@@ -2386,16 +2386,21 @@ async fn chat_subagents_runs_child_streams_progress_and_persists_logs() {
         stdout.contains("| subagents in 300 out 50"),
         "stdout missing subagent usage rollup:\n{stdout}"
     );
+    let child_id = stderr.lines()
+        .filter_map(|line| line.split_once("[subagent:"))
+        .find_map(|(_, rest)| rest.split_once("/explore] started").map(|(id, _)| id))
+        .expect("started event carries the child's id");
+    assert!(child_id.starts_with("sa-"));
     assert!(
-        stderr.contains("[subagent:sa-001/explore] started"),
+        stderr.contains(&format!("[subagent:{child_id}/explore] started")),
         "stderr missing subagent start line:\n{stderr}"
     );
     assert!(
-        stderr.contains("[subagent:sa-001/explore] tool read:"),
+        stderr.contains(&format!("[subagent:{child_id}/explore] tool read:")),
         "stderr missing child tool line:\n{stderr}"
     );
     assert!(
-        stderr.contains("[subagent:sa-001/explore] finished (end, 2 turns, in 300 out 50"),
+        stderr.contains(&format!("[subagent:{child_id}/explore] finished (end, 2 turns, in 300 out 50")),
         "stderr missing subagent finish line:\n{stderr}"
     );
 
@@ -2405,7 +2410,7 @@ async fn chat_subagents_runs_child_streams_progress_and_persists_logs() {
     assert_eq!(sessions.len(), 1);
     let child_log = project_dir
         .join(format!("{}.subagents", sessions[0].meta.id))
-        .join("sa-001.jsonl");
+        .join(format!("{child_id}.jsonl"));
     assert!(
         child_log.is_file(),
         "expected child log at {}",
