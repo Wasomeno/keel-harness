@@ -1844,6 +1844,14 @@ async fn run_turn(
                     }
                 }
                 RunEvent::Subagent(subagent_event) => match subagent_event {
+                    SubagentEvent::Rejected { id, description, reason, .. } => {
+                        check_output_write(
+                            &mut write_error,
+                            "stderr",
+                            indicator.stderr_line(format_args!("[subagent:{id}] rejected before start ({description}): {reason}")),
+                            || cancel.cancel(),
+                        );
+                    }
                     SubagentEvent::Started {
                         id,
                         agent,

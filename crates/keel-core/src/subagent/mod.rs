@@ -5,6 +5,7 @@
 //! permissions, deadlines, and cancellation.
 
 pub mod catalog;
+pub mod delivery;
 pub(crate) mod sources;
 pub mod spawn;
 pub mod tool;
@@ -30,6 +31,7 @@ use crate::run::{Harness, RunEvent, RunStop};
 use crate::session::Session;
 use crate::skills::SkillCatalog;
 use crate::store::{SessionLog, SessionMeta, SubagentLogRecord};
+use crate::subagent::delivery::{EvidenceContract, FrozenEvidenceContract};
 use crate::subagent::tool::AgentCallArgs;
 use crate::subagent::worktree::{
     WorktreeHandle, WorktreeOutcome, create_worktree, finalize_worktree, remove_worktree,
@@ -170,10 +172,17 @@ impl SubagentConfig {
     }
 }
 
-/// Live lifecycle events emitted by running subagents and surfaced through
+/// Admission and lifecycle events surfaced through
 /// [`RunEvent::Subagent`].
 #[derive(Clone, Debug)]
 pub enum SubagentEvent {
+    /// A fresh task was refused before launch; this is terminal and cannot be stopped or resumed.
+    Rejected {
+        id: String,
+        parent_call_id: Option<String>,
+        description: String,
+        reason: String,
+    },
     Started {
         id: String,
         parent_call_id: Option<String>,
@@ -212,6 +221,8 @@ pub enum SubagentEvent {
         call_id: String,
         tool: String,
         is_error: bool,
+        /// Interrupting a mutating tool does not prove its effect was undone.
+        effect_unknown: bool,
         output: String,
         duration_ms: Option<u64>,
     },
@@ -414,16 +425,6 @@ impl SubagentRuntime {
         self.config.fresh
     }
 
-    /// The parent's configured tool names and plan mode, for scoping a fresh
-    /// subagent.
-    pub(crate) fn parent_scope(&self) -> Option<(Vec<String>, bool)> {
-        self.snapshot
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|p| (p.configured_tool_names.clone(), p.plan_mode))
-    }
-
     pub(crate) fn stopper(&self) -> SubagentStopper {
         SubagentStopper {
             shared: Arc::clone(&self.shared),
@@ -490,15 +491,33 @@ impl SubagentRuntime {
         guard.push(record);
     }
 
-    fn next_id(&self) -> String {
-        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
-        format!("sa-{seq:03}")
+    /// An opaque identity that stays distinct across parent turns, processes
+    /// and restarts. Retained children keep their original (including legacy)
+    /// ids. An entropy failure must reject a launch, never reuse a counter.
+    fn new_child_id() -> Result<String, &'static str> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0_u8; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| "could not allocate a unique subagent id")?;
+        Ok(format!("sa-{:032x}", u128::from_be_bytes(bytes)))
     }
 
     pub(crate) async fn execute_call(
         self: &Arc<Self>,
         args: AgentCallArgs,
         context: &ToolContext,
+    ) -> ToolOutcome {
+        self.execute_call_with_attempt(args, context, None, None)
+            .await
+    }
+
+    async fn execute_call_with_attempt(
+        self: &Arc<Self>,
+        args: AgentCallArgs,
+        context: &ToolContext,
+        attempt: Option<&mut spawn::FreshAttempt<'_>>,
+        contract: Option<EvidenceContract>,
     ) -> ToolOutcome {
         if !self.can_spawn() {
             return ToolOutcome::error(format!(
@@ -586,10 +605,14 @@ impl SubagentRuntime {
         let use_worktree =
             requested_isolation == WorkspaceIsolation::Worktree && !definition.read_only;
 
-        let subagent_id = resumed_state
-            .as_ref()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| self.next_id());
+        let subagent_id = match (&resumed_state, attempt.as_ref()) {
+            (Some((id, _)), _) => id.clone(),
+            (None, Some(attempt)) => attempt.id.clone(),
+            (None, None) => match Self::new_child_id() {
+                Ok(id) => id,
+                Err(reason) => return ToolOutcome::error(reason),
+            },
+        };
         let is_resumed = resumed_state.is_some();
 
         // Resolve route (either retained from resumed session, or resolved from definition/parent).
@@ -601,6 +624,24 @@ impl SubagentRuntime {
             },
         };
 
+        // A changed model must be able to honor this child's effort before
+        // taking a slot, creating a worktree, or sending a provider request.
+        if fresh {
+            if let Err(reason) = spawn::validate_effort(
+                self.config.model_catalog.as_deref(),
+                child_route.provider.as_str(),
+                child_route.model.as_str(),
+                definition.reasoning,
+                definition
+                    .model
+                    .is_some()
+                    .then_some(parent.reasoning)
+                    .flatten(),
+            ) {
+                return ToolOutcome::error(reason);
+            }
+        }
+
         // Compute effective deadline: never exceeds parent's deadline.
         let now = Instant::now();
         let local_deadline = now.checked_add(self.config.default_timeout);
@@ -609,6 +650,14 @@ impl SubagentRuntime {
             (Some(p), None) => Some(p),
             (None, Some(l)) => Some(l),
             (None, None) => None,
+        };
+        let child_deadline = if contract.is_some() {
+            child_deadline
+                .into_iter()
+                .chain(context.limits.deadline)
+                .min()
+        } else {
+            child_deadline
         };
         if child_deadline.is_some_and(|d| Instant::now() >= d) {
             if let Some((id, state)) = resumed_state {
@@ -619,6 +668,11 @@ impl SubagentRuntime {
             );
         }
 
+        if contract.is_some() && !parent.hooks.is_empty() {
+            return ToolOutcome::error(
+                "exact-source evidence is unavailable with host hooks configured",
+            );
+        }
         // Run SubagentStart hook before acquiring resources or spawning.
         let child_cancel = context.cancel.child_token();
         self.shared
@@ -630,18 +684,61 @@ impl SubagentRuntime {
             shared: Arc::clone(&self.shared),
             id: subagent_id.clone(),
         };
-        let hook_extra = match parent
-            .hooks
-            .subagent_start(
-                &parent.hook_session_id,
-                parent.workspace.root(),
-                &subagent_id,
-                &definition.name,
-                &child_cancel,
-            )
-            .await
-        {
-            Ok(extra) => extra,
+        // Charge hooks and resource queues to the original child deadline. Nothing
+        // below this admission gate may create a worktree or launch a child for
+        // a request that already expired while waiting.
+        let admission = async {
+            let hook_extra = parent
+                .hooks
+                .subagent_start(
+                    &parent.hook_session_id,
+                    parent.workspace.root(),
+                    &subagent_id,
+                    &definition.name,
+                    &child_cancel,
+                )
+                .await?;
+            let permit = Arc::clone(&self.shared.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| "subagent concurrency pool is closed".to_owned())?;
+            // Named workers sharing a workspace keep the existing write lock.
+            let write_guard = if !definition.read_only && !use_worktree && !fresh {
+                Some(
+                    Arc::clone(&self.shared.shared_write_lock)
+                        .lock_owned()
+                        .await,
+                )
+            } else {
+                None
+            };
+            Ok((hook_extra, permit, write_guard))
+        };
+        let deadline_elapsed = async {
+            if let Some(deadline) = child_deadline {
+                tokio::time::sleep_until(deadline.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let expired =
+            || "subagent could not start: wall-clock deadline expired during admission".to_owned();
+        let admitted = tokio::select! {
+            biased;
+            () = child_cancel.cancelled() => Err("cancelled before subagent started".to_owned()),
+            () = deadline_elapsed => Err(expired()),
+            result = admission => result.and_then(|resources| {
+                // Monotonic check also covers an immediately ready permit on
+                // the timer boundary (before Tokio services the timer).
+                if child_deadline.is_some_and(|d| Instant::now() >= d) {
+                    Err(expired())
+                } else {
+                    Ok(resources)
+                }
+            }),
+        };
+        let (hook_extra, _permit, _write_guard) = match admitted {
+            Ok(resources) => resources,
             Err(message) => {
                 if let Some((id, state)) = resumed_state {
                     self.return_session(id, state);
@@ -650,52 +747,9 @@ impl SubagentRuntime {
             }
         };
 
-        // Acquire tree-wide concurrency permit (cancellable).
-        let _permit = tokio::select! {
-            biased;
-            () = child_cancel.cancelled() => {
-                if let Some((id, state)) = resumed_state {
-                    self.return_session(id, state);
-                }
-                return ToolOutcome::error("cancelled before subagent started");
-            }
-            permit = Arc::clone(&self.shared.semaphore).acquire_owned() => {
-                match permit {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        if let Some((id, state)) = resumed_state {
-                            self.return_session(id, state);
-                        }
-                        return ToolOutcome::error("subagent concurrency pool is closed");
-                    }
-                }
-            }
-        };
-
-        // Shared-workspace write subagents serialize on `shared_write_lock` so
-        // two parallel write workers without worktrees never race on the same files.
-        // Fresh subagents run in parallel by design; their prompt tells them
-        // to split work by file instead.
-        let _write_guard = if !definition.read_only && !use_worktree && !fresh {
-            tokio::select! {
-                biased;
-                () = child_cancel.cancelled() => {
-                    if let Some((id, state)) = resumed_state {
-                        self.return_session(id, state);
-                    }
-                    return ToolOutcome::error("cancelled while waiting for shared workspace write lock");
-                }
-                guard = Arc::clone(&self.shared.shared_write_lock).lock_owned() => Some(guard),
-            }
-        } else {
-            None
-        };
-
         // Set up workspace (shared or isolated git worktree).
-        let (child_workspace, mut active_worktree) = if let Some(existing_wt) = resumed_state
-            .as_ref()
-            .and_then(|(_, s)| s.worktree.clone())
-            .filter(|wt| wt.path.is_dir())
+        let (child_workspace, mut active_worktree) = if let Some(existing_wt) =
+            resumed_state.as_ref().and_then(|(_, s)| s.worktree.clone())
         {
             match Workspace::open(&existing_wt.path) {
                 Ok(ws) => (ws, Some(existing_wt)),
@@ -756,7 +810,66 @@ impl SubagentRuntime {
         };
 
         let child_plan_mode = parent.plan_mode || definition.read_only;
-        let child_tools = Arc::new(self.build_child_tools(&definition, &parent, child_plan_mode));
+        let mut child_tools = self.build_child_tools(&definition, &parent, child_plan_mode);
+        // Host-originated verification reads only exist on this opt-in path. Respect the
+        // actual child registry and the parent's gate. Hooks may rewrite/veto reads;
+        // until the verifier supports those semantics, do not read a byte when present.
+        let delivery = if let Some(contract) = contract {
+            let Some(native) = child_tools
+                .get("read")
+                .filter(|r| r.read_only() && r.bounded_read_compatible())
+            else {
+                return ToolOutcome::error(
+                    "exact-source evidence requires an allowed native read implementation",
+                );
+            };
+            if parent
+                .limits
+                .max_output_bytes
+                .min(context.limits.max_output_bytes)
+                < spawn::MAX_RESULT_CHARS + 512
+            {
+                return ToolOutcome::error(
+                    "output limit is too small to deliver a complete exact-source receipt",
+                );
+            }
+            let root = child_workspace.clone();
+            let plan = contract.clone();
+            let io_cancel = child_cancel.child_token();
+            let _stop_io_on_exit = io_cancel.clone().drop_guard();
+            let freeze = async {
+                authorize_evidence_reads(&contract, &parent.permissions, &child_cancel).await?;
+                tokio::task::spawn_blocking(move || {
+                    FrozenEvidenceContract::freeze_with_cancel(&root, &plan, &io_cancel)
+                })
+                .await
+                .map_err(|_| "could not capture source evidence".to_owned())?
+            };
+            let frozen = match within_delivery_budget(&child_cancel, child_deadline, freeze).await {
+                Ok(Ok(frozen)) => Arc::new(frozen),
+                Ok(Err(reason)) => return ToolOutcome::error(reason),
+                Err(stop) => {
+                    return ToolOutcome::error(format!(
+                        "exact-source capture stopped: {}",
+                        stop.as_str()
+                    ));
+                }
+            };
+            child_tools = ToolRegistry::new();
+            child_tools.register(spawn::EvidenceRead {
+                source: Arc::clone(&frozen),
+                native,
+            });
+            Some((contract, frozen))
+        } else {
+            None
+        };
+        let child_tools = Arc::new(child_tools);
+        let child_tool_mode = if delivery.is_some() {
+            ToolMode::Direct
+        } else {
+            parent.tool_mode
+        };
 
         // Build or restore child Session + optional JSONL SessionLog.
         let mut child_session = Session::new(child_route.clone(), parent.client.clone())
@@ -793,6 +906,10 @@ impl SubagentRuntime {
             }
         } else {
             let mut system = build_child_system_prompt(&definition, &parent.skills);
+            if let Some((_, frozen)) = &delivery {
+                system.push_str("\n\n");
+                system.push_str(&frozen.worker_instructions());
+            }
             if let Some(extra) = hook_extra.as_deref() {
                 system = effective_system_prompt(Some(&system), Some(extra)).unwrap_or(system);
             }
@@ -809,13 +926,26 @@ impl SubagentRuntime {
                 .max_output_tokens(child_session.max_output_tokens)
                 .temperature(child_session.temperature)
                 .cache(Some(child_session.cache.clone()))
-                .tool_mode(parent.tool_mode);
+                .tool_mode(child_tool_mode);
+                // Keep this transcript inspectable through its recorded audit path,
+                // but never load it via checkout_session's general-agent fallback.
+                let evidence_logs;
+                let log_dir = if delivery.is_some() {
+                    evidence_logs = log_dir.join("exact-source-audit");
+                    evidence_logs.as_path()
+                } else {
+                    log_dir.as_path()
+                };
                 match SessionLog::create(log_dir, &meta) {
                     Ok(log) => {
                         child_log_path = Some(log.path().to_path_buf());
                         Some(Arc::new(log))
                     }
-                    Err(_) => None,
+                    Err(error) => {
+                        return ToolOutcome::error(format!(
+                            "subagent was not started: could not create its session log: {error}"
+                        ));
+                    }
                 }
             } else {
                 None
@@ -842,6 +972,11 @@ impl SubagentRuntime {
 
         let mut child_limits = parent.limits.clone();
         child_limits.deadline = child_deadline;
+        if delivery.is_some() {
+            child_limits.max_output_bytes = child_limits
+                .max_output_bytes
+                .min(context.limits.max_output_bytes);
+        }
 
         let mut child_harness = Harness::new(child_session, child_tools, child_workspace)
             .with_permissions(child_permissions)
@@ -856,7 +991,7 @@ impl SubagentRuntime {
                 if is_resumed { "resume" } else { "startup" },
             )
             .with_sandbox(parent.sandbox)
-            .with_tool_mode(parent.tool_mode);
+            .with_tool_mode(child_tool_mode);
 
         if definition.read_only {
             child_harness.enable_source_locations();
@@ -901,6 +1036,9 @@ impl SubagentRuntime {
         let model_label = format!("{}/{}", child_route.provider, child_route.model);
         let started_at = Instant::now();
 
+        if let Some(attempt) = attempt {
+            attempt.mark_started();
+        }
         self.emit(SubagentEvent::Started {
             id: subagent_id.clone(),
             parent_call_id,
@@ -916,9 +1054,17 @@ impl SubagentRuntime {
 
         let event_id = subagent_id.clone();
         let event_agent = definition.name.clone();
-        let run_result = child_harness
-            .run(&args.prompt, |event| match event {
-                RunEvent::Model(LlmEvent::TextDelta { index, delta }) if !delta.is_empty() => {
+        let mut prompt = args.prompt.clone();
+        let mut repairs = 0_u8;
+        let mut turns_so_far = 0_usize;
+        let mut total_usage = Usage::default();
+        // One operation, one child identity, one original wall clock and turn budget.
+        // Only an authoritative EndTurn with a repairable evidence defect can re-enter.
+        let (stop, body_text, is_error) = loop {
+            let run = child_harness.run(&prompt, |event| match event {
+                RunEvent::Model(LlmEvent::TextDelta { index, delta })
+                    if delivery.is_none() && !delta.is_empty() =>
+                {
                     self.emit(SubagentEvent::TextDelta {
                         id: event_id.clone(),
                         agent: event_agent.clone(),
@@ -926,7 +1072,9 @@ impl SubagentRuntime {
                         delta: delta.clone(),
                     });
                 }
-                RunEvent::Model(LlmEvent::ReasoningDelta { index, delta }) if !delta.is_empty() => {
+                RunEvent::Model(LlmEvent::ReasoningDelta { index, delta })
+                    if delivery.is_none() && !delta.is_empty() =>
+                {
                     self.emit(SubagentEvent::ReasoningDelta {
                         id: event_id.clone(),
                         agent: event_agent.clone(),
@@ -953,6 +1101,7 @@ impl SubagentRuntime {
                     call_id,
                     name,
                     is_error,
+                    effect_unknown,
                     preview,
                     output,
                     duration_ms,
@@ -964,6 +1113,7 @@ impl SubagentRuntime {
                         call_id: call_id.to_owned(),
                         tool: name.to_owned(),
                         is_error,
+                        effect_unknown,
                         output: if output.is_empty() && !preview.is_empty() {
                             preview.to_owned()
                         } else {
@@ -976,7 +1126,7 @@ impl SubagentRuntime {
                     self.emit(SubagentEvent::TurnFinished {
                         id: event_id.clone(),
                         agent: event_agent.clone(),
-                        turn,
+                        turn: turn + turns_so_far,
                         stop,
                     });
                 }
@@ -984,12 +1134,117 @@ impl SubagentRuntime {
                     self.emit(nested.clone());
                 }
                 _ => {}
-            })
-            .await;
+            });
+            // Normal runs retain their original cancellation semantics. For a verified
+            // lookup the shared deadline must also interrupt an in-flight provider wait.
+            let (timed_out, run_result) =
+                if let Some(d) = child_deadline.filter(|_| delivery.is_some()) {
+                    tokio::pin!(run);
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(d.into()) => {
+                            child_cancel.cancel();
+                            (true, run.await)
+                        }
+                        result = &mut run => (Instant::now() >= d, result),
+                    }
+                } else {
+                    (false, run.await)
+                };
+            let outcome = match run_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let side = child_harness.session_mut().take_compaction_usage();
+                    self.add_usage(side);
+                    total_usage += side;
+                    let text = if delivery.is_some() {
+                        unverified("child model request failed", repairs)
+                    } else {
+                        format!("subagent model request failed: {error}")
+                    };
+                    if delivery.is_some() && (timed_out || child_cancel.is_cancelled()) {
+                        let stop = if timed_out {
+                            RunStop::TaskTimeout
+                        } else {
+                            RunStop::Cancelled
+                        };
+                        break (stop, unverified(stop.as_str(), repairs), true);
+                    }
+                    break (RunStop::Failed, text, true);
+                }
+            };
+            let usage = outcome.usage + outcome.compaction_usage;
+            total_usage += usage;
+            self.add_usage(usage);
+            turns_so_far += outcome.turns;
+            let text = outcome.text();
+            let Some((contract, frozen)) = &delivery else {
+                let body = match outcome.stop_detail {
+                    Some(detail) if !text.is_empty() => format!("{detail}\n\n{text}"),
+                    Some(detail) => detail,
+                    None => text,
+                };
+                break (outcome.stop, body, outcome.stop.is_harness_cut());
+            };
+            if timed_out || child_cancel.is_cancelled() {
+                let stop = if timed_out {
+                    RunStop::TaskTimeout
+                } else {
+                    RunStop::Cancelled
+                };
+                break (stop, unverified(stop.as_str(), repairs), true);
+            }
+            if outcome.stop != RunStop::EndTurn {
+                break (
+                    outcome.stop,
+                    unverified(outcome.stop.as_str(), repairs),
+                    true,
+                );
+            }
+            let frozen = Arc::clone(frozen);
+            let io_cancel = child_cancel.child_token();
+            let _stop_io_on_exit = io_cancel.clone().drop_guard();
+            let verify = async {
+                authorize_evidence_reads(contract, &parent.permissions, &child_cancel)
+                    .await
+                    .map_err(|msg| (msg, false))?;
+                tokio::task::spawn_blocking(move || frozen.verify_with_cancel(&text, &io_cancel))
+                    .await
+                    .map_err(|_| ("could not check source evidence".to_owned(), false))?
+                    .map_err(|err| (err.to_string(), err.repairable()))
+            };
+            match within_delivery_budget(&child_cancel, child_deadline, verify).await {
+                Err(stop) => break (stop, unverified(stop.as_str(), repairs), true),
+                Ok(Ok(mut receipt)) => {
+                    receipt["repair_attempts"] = serde_json::json!(repairs);
+                    break (RunStop::EndTurn, receipt.to_string(), false);
+                }
+                Ok(Err((reason, true))) if repairs == 0 && turns_so_far < child_max_turns => {
+                    repairs = 1;
+                    child_harness = child_harness.with_max_turns(child_max_turns - turns_so_far);
+                    self.emit(SubagentEvent::TextDelta {
+                        id: event_id.clone(),
+                        agent: event_agent.clone(),
+                        index: 0,
+                        delta: "Checking a corrected source citation.\n".to_owned(),
+                    });
+                    // Only host diagnostics, never the missing quote or new source bytes.
+                    prompt = format!(
+                        "Exact-source evidence repair, one attempt. Verifier: {reason}\nReturn a complete corrected evidence object under the original criteria. No other changes."
+                    );
+                }
+                Ok(Err((reason, _))) => {
+                    break (RunStop::Failed, unverified(&reason, repairs), true);
+                }
+            }
+        };
+        let turns = turns_so_far;
 
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        // Finalize worktree (remove if clean, keep & summarize if dirty).
+        // Finalization is part of the operation: an unverified cleanup must not
+        // turn into an apparently successful child with no retained artifacts.
+        let mut cleanup_unknown = false;
         let worktree_outcome = if let Some(handle) = active_worktree.take() {
             self.shared
                 .active_worktrees
@@ -1005,6 +1260,7 @@ impl SubagentRuntime {
                     Some(outcome)
                 }
                 Ok(Err(_)) | Err(_) => {
+                    cleanup_unknown = true;
                     active_worktree = Some(handle);
                     None
                 }
@@ -1013,59 +1269,65 @@ impl SubagentRuntime {
             None
         };
 
-        let (stop, turns, total_usage, body_text, is_error) = match run_result {
-            Ok(outcome) => {
-                let child_usage = outcome.usage + outcome.compaction_usage;
-                self.add_usage(child_usage);
-                let mut text = outcome.text();
-                if let Some(detail) = outcome.stop_detail {
-                    text = if text.is_empty() {
-                        detail
-                    } else {
-                        format!("{detail}\n\n{text}")
-                    };
-                }
-                // A partial report can inform the parent, but a child cut is
-                // not a successful delegated operation.
-                let err_flag = outcome.stop.is_harness_cut();
-                (outcome.stop, outcome.turns, child_usage, text, err_flag)
-            }
-            Err(error) => {
-                let side_usage = child_harness.session_mut().take_compaction_usage();
-                if !side_usage.is_zero() {
-                    self.add_usage(side_usage);
-                }
-                (
-                    RunStop::Failed,
-                    0,
-                    side_usage,
-                    format!("subagent model request failed: {error}"),
-                    true,
-                )
-            }
+        let (stop, body_text, is_error) = if cleanup_unknown {
+            // Keep paths and branch metadata in the local result record; do
+            // not send raw Git diagnostics or private paths to the provider.
+            let warning = "Worktree cleanup could not be verified. Inspect the local worktree and branch before retrying.";
+            let text = if body_text.is_empty() {
+                warning.to_owned()
+            } else {
+                format!("{warning}\n\n{body_text}")
+            };
+            let stop = if stop == RunStop::EndTurn {
+                RunStop::Failed
+            } else {
+                stop
+            };
+            (stop, text, true)
+        } else {
+            (stop, body_text, is_error)
         };
 
         // Persist updated child state in memory so the parent can `resume` it.
-        let stored = StoredSubagent {
-            agent_name: definition.name.clone(),
-            route: child_route.clone(),
-            system: child_harness.session().system.clone(),
-            history: child_harness.session().history.clone(),
-            working_memory: child_harness.session().working_memory().cloned(),
-            pending_script_facts: child_harness.session().pending_script_facts().clone(),
-            worktree: active_worktree.clone(),
-            in_use: false,
-            order: self.shared.next_seq.fetch_add(1, Ordering::Relaxed),
-        };
-        self.return_session(subagent_id.clone(), stored);
+        if delivery.is_none() {
+            let stored = StoredSubagent {
+                agent_name: definition.name.clone(),
+                route: child_route.clone(),
+                system: child_harness.session().system.clone(),
+                history: child_harness.session().history.clone(),
+                working_memory: child_harness.session().working_memory().cloned(),
+                pending_script_facts: child_harness.session().pending_script_facts().clone(),
+                worktree: active_worktree.clone(),
+                in_use: false,
+                order: self.shared.next_seq.fetch_add(1, Ordering::Relaxed),
+            };
+            self.return_session(subagent_id.clone(), stored);
+        }
 
         let (wt_path_opt, wt_branch_opt) = match &worktree_outcome {
             Some(WorktreeOutcome::Retained { path, branch, .. }) => {
                 (Some(path.clone()), Some(branch.clone()))
             }
+            _ if cleanup_unknown => match active_worktree.as_ref() {
+                Some(wt) => (
+                    wt.path.is_dir().then(|| wt.path.clone()),
+                    Some(wt.branch.clone()),
+                ),
+                None => (None, None),
+            },
             _ => (None, None),
         };
 
+        // The app sees only host-normalized evidence or a host-declared failure,
+        // never the worker's candidate JSON masquerading as a verified answer.
+        if delivery.is_some() {
+            self.emit(SubagentEvent::TextDelta {
+                id: subagent_id.clone(),
+                agent: definition.name.clone(),
+                index: 0,
+                delta: body_text.clone(),
+            });
+        }
         // Emit Finished event & record auxiliary log entry for parent SessionLog.
         self.emit(SubagentEvent::Finished {
             id: subagent_id.clone(),
@@ -1108,22 +1370,33 @@ impl SubagentRuntime {
             .await
             .err();
 
-        let partial_sources = if stop == RunStop::MaxTurns && body_text.trim().is_empty() {
-            child_harness.partial_source_locations()
+        let partial_sources =
+            if delivery.is_none() && stop == RunStop::MaxTurns && body_text.trim().is_empty() {
+                child_harness.partial_source_locations()
+            } else {
+                None
+            };
+        let rendered = if delivery.is_some() {
+            format!(
+                "subagent_id: {subagent_id}\nagent: {}\nstatus: {} ({turns} turns, {} in / {} out tokens)\n\n{body_text}",
+                definition.name,
+                stop.as_str(),
+                total_usage.input_tokens,
+                total_usage.output_tokens
+            )
         } else {
-            None
+            format_outcome(
+                &subagent_id,
+                &definition.name,
+                stop,
+                turns,
+                total_usage,
+                worktree_outcome.as_ref(),
+                &body_text,
+                partial_sources.as_deref(),
+                stop_hook_err.as_deref(),
+            )
         };
-        let rendered = format_outcome(
-            &subagent_id,
-            &definition.name,
-            stop,
-            turns,
-            total_usage,
-            worktree_outcome.as_ref(),
-            &body_text,
-            partial_sources.as_deref(),
-            stop_hook_err.as_deref(),
-        );
 
         if is_error || stop_hook_err.is_some() {
             ToolOutcome::error(rendered)
@@ -1266,6 +1539,11 @@ impl SubagentRuntime {
         id: &str,
         parent: &ParentSnapshot,
     ) -> Result<StoredSubagent, String> {
+        // Log locations are never caller-supplied. Old numeric opaque IDs and
+        // modern random IDs are accepted, but not arbitrary filesystem paths.
+        if !valid_resume_id(id) {
+            return Err("invalid subagent identity".into());
+        }
         let mut map = self
             .shared
             .sessions
@@ -1360,6 +1638,16 @@ impl SubagentRuntime {
     }
 }
 
+fn valid_resume_id(id: &str) -> bool {
+    id.strip_prefix("sa-").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
+
 fn build_child_system_prompt(definition: &SubagentDefinition, skills: &SkillCatalog) -> String {
     let mut system = definition.instructions.clone();
     for skill_name in &definition.skills {
@@ -1373,6 +1661,114 @@ fn build_child_system_prompt(definition: &SubagentDefinition, skills: &SkillCata
         }
     }
     system
+}
+
+async fn authorize_evidence_reads(
+    contract: &EvidenceContract,
+    permissions: &PermissionGate,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    for path in contract
+        .criteria
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect::<BTreeSet<_>>()
+    {
+        if cancel.is_cancelled() {
+            return Err("source evidence read cancelled".into());
+        }
+        let decision = permissions
+            .check(
+                "read",
+                &format!("Read {path} for exact-source evidence"),
+                &serde_json::json!({"path":path}),
+                cancel,
+            )
+            .await;
+        if !decision.is_allowed() {
+            return Err("source evidence read not authorized".into());
+        }
+    }
+    Ok(())
+}
+
+async fn within_delivery_budget<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline: Option<Instant>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, RunStop> {
+    let elapsed = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d.into()).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(RunStop::Cancelled),
+        _ = elapsed => Err(RunStop::TaskTimeout),
+        result = work => {
+            if cancel.is_cancelled() { Err(RunStop::Cancelled) }
+            else if deadline.is_some_and(|d| Instant::now() >= d) { Err(RunStop::TaskTimeout) }
+            else { Ok(result) }
+        }
+    }
+}
+
+fn unverified(reason: &str, repairs: u8) -> String {
+    serde_json::json!({"status":"unverified", "scope":"exact_source_evidence", "repair_attempts":repairs,
+        "reason":spawn::cap_result(reason, 500)}).to_string()
+}
+
+#[cfg(test)]
+mod exact_source_policy_tests {
+    use super::*;
+    use crate::subagent::delivery::EvidenceCriterion;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn retained_child_ids_are_opaque_single_component_names() {
+        assert!(valid_resume_id("sa-001"));
+        assert!(valid_resume_id("sa-30b6e12dc2614ea7bfe597f5013a74af"));
+        assert!(!valid_resume_id("source-audit"));
+        assert!(!valid_resume_id("sa-component/child"));
+    }
+
+    #[tokio::test]
+    async fn reading_source_evidence_needs_permission_and_time() {
+        let plan = EvidenceContract {
+            criteria: vec![EvidenceCriterion {
+                id: "default".into(),
+                path: "src/lib.rs".into(),
+                contains: "DEFAULT".into(),
+            }],
+        };
+        let cancel = CancellationToken::new();
+        assert!(
+            authorize_evidence_reads(&plan, &PermissionGate::DenyAll, &cancel)
+                .await
+                .is_err()
+        );
+        let (gate, mut requests) = PermissionGate::ask();
+        let authorize = authorize_evidence_reads(&plan, &gate, &cancel);
+        let allow = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.tool, "read");
+            assert_eq!(request.arguments, serde_json::json!({"path":"src/lib.rs"}));
+            request.respond(keel_tools::PermissionDecision::Allow);
+        };
+        assert!(tokio::join!(authorize, allow).0.is_ok());
+        let wait = std::future::pending::<()>();
+        assert_eq!(
+            within_delivery_budget(&cancel, Some(Instant::now()), wait).await,
+            Err(RunStop::TaskTimeout)
+        );
+        cancel.cancel();
+        assert_eq!(
+            within_delivery_budget(&cancel, None, async { 4 }).await,
+            Err(RunStop::Cancelled)
+        );
+    }
 }
 
 fn scoped_permissions(

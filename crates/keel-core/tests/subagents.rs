@@ -80,6 +80,12 @@ fn tool_names_in_request(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn result_child_id(text: &str) -> &str {
+    let id = text.lines().find_map(|line| line.strip_prefix("subagent_id: ")).unwrap();
+    assert!(id.starts_with("sa-") && !id.contains('/'), "{id}");
+    id
+}
+
 fn tool_results(harness: &Harness) -> Vec<(String, bool)> {
     harness
         .session()
@@ -153,7 +159,13 @@ async fn capped_explore_hands_source_locations_back_to_parent() {
         .with_permissions(PermissionGate::AllowAll)
         .with_tool_mode(mode)
         .with_subagents(SubagentConfig::default());
-        let outcome = harness.run("Find the route", |_| {}).await.unwrap();
+        let mut child_id = None;
+        let outcome = harness.run("Find the route", |event| {
+            if let RunEvent::Subagent(SubagentEvent::Started { id, .. }) = event {
+                assert!(child_id.replace(id.clone()).is_none());
+            }
+        }).await.unwrap();
+        let child_id = child_id.expect("the capped worker actually started");
         assert_eq!(outcome.stop, RunStop::EndTurn);
         let requests = provider.requests().await;
         assert_eq!(requests.len(), 3, "handoff must not add a model call");
@@ -192,7 +204,9 @@ async fn capped_explore_hands_source_locations_back_to_parent() {
         );
         assert!(handoff.contains("material question"), "{handoff}");
         assert!(
-            handoff.contains("`resume: \"sa-001\"`") && handoff.contains("`max_turns`"),
+            handoff.contains(&format!("subagent_id: {child_id}"))
+                && handoff.contains(&format!("`resume: \"{child_id}\"`"))
+                && handoff.contains("`max_turns`"),
             "{handoff}"
         );
         assert!(
@@ -268,11 +282,7 @@ async fn explore_subagent_isolates_context_rolls_up_usage_and_emits_live_events(
     let results = tool_results(&harness);
     assert_eq!(results.len(), 1);
     assert!(!results[0].1, "{}", results[0].0);
-    assert!(
-        results[0].0.contains("subagent_id: sa-001"),
-        "{}",
-        results[0].0
-    );
+    let result_id = result_child_id(&results[0].0);
     assert!(
         results[0].0.contains("Found 2 lines in secret.txt"),
         "{}",
@@ -288,7 +298,7 @@ async fn explore_subagent_isolates_context_rolls_up_usage_and_emits_live_events(
     assert!(
         subagent_events
             .iter()
-            .any(|e| matches!(e, SubagentEvent::Started { id, agent, .. } if id == "sa-001" && agent == "explore")),
+            .any(|e| matches!(e, SubagentEvent::Started { id, agent, .. } if id == result_id && agent == "explore")),
         "{subagent_events:?}"
     );
     assert!(
@@ -538,16 +548,9 @@ async fn resume_continues_prior_subagent_history_and_persists_session_logs() {
         ),
         // Child turn 1
         answer_turn("Noted ALPHA_42."),
-        // Parent turn 2: resume sa-001
-        tool_turn(
-            "p2",
-            "agent",
-            r#"{"resume":"sa-001","prompt":"What token did I give you?"}"#,
-        ),
-        // Child resumed turn 2
+        answer_turn("Ready to resume."),
+        // A resumed child sticks to its own original route.
         answer_turn("You gave me ALPHA_42."),
-        // Parent final
-        answer_turn("All good."),
     ])
     .await;
 
@@ -562,8 +565,22 @@ async fn resume_continues_prior_subagent_history_and_persists_session_logs() {
     .with_permissions(PermissionGate::AllowAll)
     .with_subagents(SubagentConfig::default().with_log_dir(subagent_log_dir.clone()));
 
-    let outcome = harness.run("start and resume", |_| {}).await.unwrap();
+    let first = harness.run("start", |_| {}).await.unwrap();
+    assert_eq!(first.stop, RunStop::EndTurn);
+    let first_results = tool_results(&harness);
+    let child_id = result_child_id(&first_results[0].0);
+    // The parent learns the opaque id from the handoff, not from a counter.
+    let followup = FauxProvider::start(vec![
+        tool_turn(
+            "p2", "agent",
+            &serde_json::json!({"resume": child_id, "prompt": "What token did I give you?"}).to_string(),
+        ),
+        answer_turn("All good."),
+    ]).await;
+    harness.session_mut().route = route(followup.url().to_owned());
+    let outcome = harness.run("resume", |_| {}).await.unwrap();
     assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.text(), "All good.");
 
     // Check that the resumed child request carried its earlier conversation history.
     let requests = provider.requests().await;
@@ -575,9 +592,9 @@ async fn resume_continues_prior_subagent_history_and_persists_session_logs() {
         "resumed child must include prior turns:\n{serialized}"
     );
 
-    // Verify child log was persisted under `<parent>.subagents/sa-001.jsonl`
+    // Verify the child log resides in the parent's own subagent directory
     // and does NOT pollute top-level `store::list`.
-    assert!(subagent_log_dir.join("sa-001.jsonl").is_file());
+    assert!(subagent_log_dir.join(format!("{child_id}.jsonl")).is_file());
     let sessions = store::list(log_dir.path()).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].meta.id, "parent-1");
@@ -587,6 +604,52 @@ async fn resume_continues_prior_subagent_history_and_persists_session_logs() {
     assert!(!replayed_messages.is_empty());
     let raw_parent = std::fs::read_to_string(parent_log.path()).unwrap();
     assert!(raw_parent.contains("\"type\":\"subagent\""), "{raw_parent}");
+}
+
+#[tokio::test]
+async fn independent_native_style_roots_keep_distinct_child_logs_across_turns() {
+    let workspace = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    // A well-formed legacy child log remains readable and unchanged.
+    let old = SessionLog::create(logs.path(), &SessionMeta::new("sa-001", "test", "old", "openai-chat")).unwrap();
+    old.append(&keel_llm_types::Message::user("legacy marker")).unwrap();
+    let legacy = std::fs::read(old.path()).unwrap();
+    let root_path = workspace.path();
+    let log_path = logs.path();
+    let spawn = |marker: &'static str| async move {
+        let provider = FauxProvider::start(vec![
+            tool_turn("same-local-call", "spawn_subagents", r#"{"tasks":[{"brief":"Read only"}]}"#),
+            answer_turn(marker),
+            answer_turn("Parent done."),
+        ]).await;
+        let mut root = fresh_harness(provider.url(), root_path).with_subagents(
+            SubagentConfig::new(SubagentCatalog::empty())
+                .with_fresh(true)
+                .with_log_dir(log_path.to_owned())
+        );
+        let mut started = Vec::new();
+        let result = root.run("Delegate a lookup", |event| {
+            if let RunEvent::Subagent(SubagentEvent::Started { id, .. }) = event { started.push(id.clone()); }
+        }).await.unwrap();
+        assert_eq!(result.stop, RunStop::EndTurn);
+        assert_eq!(started.len(), 1);
+        (started.pop().unwrap(), marker)
+    };
+    let first = spawn("first fresh result").await;
+    let second = spawn("second fresh result").await;
+    let (left, right) = tokio::join!(spawn("concurrent left"), spawn("concurrent right"));
+    let receipts = [first, second, left, right];
+    let ids: std::collections::BTreeSet<_> = receipts.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), receipts.len());
+    for (id, marker) in receipts {
+        let (_, meta, history, _) = SessionLog::open_with_state(logs.path(), &id).unwrap();
+        assert_eq!(meta.id, id);
+        let replay = serde_json::to_string(&history).unwrap();
+        assert!(replay.contains(marker), "{replay}");
+        assert!(!replay.contains("legacy marker"), "{replay}");
+    }
+    assert_eq!(std::fs::read(old.path()).unwrap(), legacy);
+    assert_eq!(SessionLog::open_with_state(logs.path(), "sa-001").unwrap().2.len(), 1);
 }
 
 #[tokio::test]
@@ -644,7 +707,7 @@ async fn worktree_isolation_keeps_dirty_branch_and_cleans_empty_worktree() {
     assert!(!results[0].1, "{}", results[0].0);
     assert!(results[0].0.contains("worktree:"), "{}", results[0].0);
     assert!(
-        results[0].0.contains("branch: keel/subagent-sa-001"),
+        results[0].0.contains(&format!("branch: keel/subagent-{}", result_child_id(&results[0].0))),
         "{}",
         results[0].0
     );
@@ -660,6 +723,53 @@ async fn worktree_isolation_keeps_dirty_branch_and_cleans_empty_worktree() {
         .flatten()
         .collect();
     assert_eq!(remaining.len(), 1);
+}
+
+#[tokio::test]
+async fn failed_worktree_inspection_is_reported_as_incomplete_without_losing_the_artifact() {
+    let repo = tempfile::tempdir().unwrap();
+    let wt_base = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+    let (child, release) = answer_turn("No edits needed.").with_gated_headers();
+    let provider = FauxProvider::start(vec![
+        tool_turn("p", "agent", r#"{"agent":"worker","isolation":"worktree","prompt":"Check notes"}"#),
+        child,
+        answer_turn("Parent done."),
+    ]).await;
+    let mut root = Harness::new(
+        Session::new(route(provider.url().to_owned()), Client::new().unwrap()),
+        Arc::new(builtin::registry()),
+        Workspace::open(repo.path()).unwrap(),
+    )
+    .with_permissions(PermissionGate::AllowAll)
+    .with_subagents(SubagentConfig::default().with_worktree_dir(wt_base.path().to_owned()));
+
+    let mut release = Some(release);
+    let mut artifact = None;
+    let result = root.run("Inspect the fixture", |event| match event {
+        RunEvent::Subagent(SubagentEvent::Started { worktree: Some(path), .. }) => {
+            // Simulate a user changing the checked-out branch while the worker
+            // is running; the runtime must not declare this checkout disposable.
+            let check = Command::new("git").current_dir(path)
+                .args(["-c", "core.hooksPath=/dev/null", "checkout", "--detach", "HEAD"])
+                .output().unwrap();
+            assert!(check.status.success());
+            release.take().unwrap().send(()).unwrap();
+        }
+        RunEvent::Subagent(SubagentEvent::Finished { stop, worktree, worktree_branch, .. }) => {
+            assert_eq!(*stop, RunStop::Failed);
+            artifact = Some((worktree.clone().unwrap(), worktree_branch.clone().unwrap()));
+        }
+        _ => {}
+    }).await.unwrap();
+    assert_eq!(result.stop, RunStop::EndTurn);
+    let (path, branch) = artifact.expect("local artifact receipt");
+    assert!(path.is_dir());
+    assert!(branch.starts_with("keel/subagent-"));
+    let results = tool_results(&root);
+    assert!(results[0].1);
+    assert!(results[0].0.contains("Worktree cleanup could not be verified"));
+    assert!(!results[0].0.contains(path.to_string_lossy().as_ref()));
 }
 
 #[tokio::test]
@@ -975,7 +1085,7 @@ async fn fresh_subagents_run_in_parallel_with_a_fresh_context() {
         // parent's conversation.
         let text = body.to_string();
         assert!(text.contains("You have no other role"));
-        assert!(text.contains("2 subagents were started together"));
+        assert!(text.contains("2 subagents were assigned together"));
         assert!(text.contains("Summarize a.txt") ^ text.contains("Summarize b.txt"));
         assert!(!text.contains("look at both files"));
     }
@@ -1044,3 +1154,10 @@ async fn one_fresh_subagent_can_be_stopped_alone() {
     assert!(stopper.running().is_empty());
     assert!(!stopper.stop("sa-missing"));
 }
+
+#[path = "cases/fresh_contract.rs"]
+mod fresh_contract;
+
+#[cfg(unix)]
+#[path = "cases/subagent_deadline.rs"]
+mod subagent_deadline;

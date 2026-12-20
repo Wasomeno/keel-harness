@@ -345,26 +345,79 @@ fn read(
     remaining: usize,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, &'static str> {
+    let (name, device, inode) = found.names.get(index).ok_or("entry_unavailable")?;
+    read_regular_text(&found.directory, name, Some((*device, *inode)), remaining, MAX_FILE_BYTES, cancel)
+}
+
+/// A literal file named by an approved evidence contract, never a glob.
+/// This accepts only ordinary filename components, not hidden or sensitive names.
+pub fn valid_evidence_path(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 192 && path.split('/').count() <= 12
+        && path.split('/').all(valid_name)
+}
+
+/// Read exactly one bounded, workspace-relative ordinary file. Callers must
+/// first admit the native read for this exact path, including hook/permission
+/// policy. This primitive is NOT a model tool and has no permission of its own.
+pub fn read_evidence_text(workspace: &crate::Workspace, path: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<String, &'static str> {
+    if cancel.is_cancelled() { return Err("cancelled"); }
+    if !valid_evidence_path(path) {
+        return Err("invalid_evidence_path");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        const LIMIT: usize = 256 * 1024;
+        // If the root itself was replaced, an old directory descriptor is no
+        // longer proof about the workspace the user sees at that path.
+        let root = workspace.open_bounded_directory(".").map_err(|_| "workspace_unavailable")?
+            .metadata().map_err(|_| "workspace_unavailable")?;
+        let visible = std::fs::symlink_metadata(workspace.root()).map_err(|_| "workspace_unavailable")?;
+        if !visible.is_dir() || root.dev() != visible.dev() || root.ino() != visible.ino() {
+            return Err("workspace_changed");
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+        let directory = workspace.open_bounded_directory(parent).map_err(|_| "directory_unavailable")?;
+        read_regular_text(&directory, name, None, LIMIT, LIMIT, cancel)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = workspace;
+        Err("unsupported_platform")
+    }
+}
+
+#[cfg(unix)]
+fn read_regular_text(
+    directory: &std::fs::File,
+    name: &str,
+    expected: Option<(u64, u64)>,
+    remaining: usize,
+    file_cap: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, &'static str> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
     use std::io::Read;
 
     stop(cancel)?;
-    let (name, device, inode) = found.names.get(index).ok_or("entry_unavailable")?;
     // Reject special files without opening them, then recheck the opened fd.
-    let stat = statat(&found.directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+    let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|_| "entry_unavailable")?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err("not_regular_file");
     }
     let fd = openat(
-        &found.directory,
-        name.as_str(),
+        directory,
+        name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|_| "read_unavailable")?;
     let actual = fstat(&fd).map_err(|_| "read_unavailable")?;
-    if actual.st_nlink != 1 || (*device, *inode) != (actual.st_dev as u64, actual.st_ino as u64) {
+    if actual.st_nlink != 1
+        || stat.st_dev != actual.st_dev
+        || stat.st_ino != actual.st_ino
+        || expected.is_some_and(|identity| identity != (actual.st_dev as u64, actual.st_ino as u64)) {
         return Err("aliased_or_changed_file");
     }
     let mut file = std::fs::File::from(fd);
@@ -372,8 +425,8 @@ fn read(
     if !meta.is_file() {
         return Err("not_regular_file");
     }
-    let limit = MAX_FILE_BYTES.min(remaining);
-    let limit_reason = if limit == MAX_FILE_BYTES {
+    let limit = file_cap.min(remaining);
+    let limit_reason = if limit == file_cap {
         "file_limit"
     } else {
         "total_io_limit"
@@ -399,6 +452,14 @@ fn read(
     stop(cancel)?;
     if data.len() > limit {
         return Err(limit_reason);
+    }
+    let after = file.metadata().map_err(|_| "read_unavailable")?;
+    use std::os::unix::fs::MetadataExt;
+    if after.nlink() != 1 || after.len() != data.len() as u64 || after.len() != meta.len()
+        || after.mtime() != meta.mtime() || after.mtime_nsec() != meta.mtime_nsec()
+        || after.ctime() != meta.ctime() || after.ctime_nsec() != meta.ctime_nsec()
+    {
+        return Err("file_changed_during_read");
     }
     if data.contains(&0) {
         return Err("not_utf8_text");
