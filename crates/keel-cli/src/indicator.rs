@@ -278,7 +278,10 @@ impl IndicatorState {
     }
 }
 
+type InterruptAction = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 struct Inner {
+    cancel: InterruptAction,
     enabled: bool,
     state: Arc<Mutex<IndicatorState>>,
     ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -336,7 +339,7 @@ impl Indicator {
     /// `mcp_requested` says whether this run may start MCP servers.
     /// `keel-mcp` writes KEEL_MCP_DEBUG lines straight to stderr during a
     /// turn, where a repaint would erase them, so the line stays off only when
-    /// both are true. The Ctrl-C handler only starts when the line is enabled,
+    /// both are true. The Ctrl-C handler also works for piped turns,
     /// and each turn starts its own ticker; piped runs do no extra work.
     pub fn new(mcp_requested: bool) -> Self {
         let mcp_debug_lines = mcp_requested && std::env::var_os("KEEL_MCP_DEBUG").is_some();
@@ -347,9 +350,11 @@ impl Indicator {
             line_terminal,
             Instant::now(),
         )));
-        let interrupt = enabled.then(|| spawn_interrupt(Arc::clone(&state)));
+        let cancel = Arc::new(Mutex::new(None));
+        let interrupt = Some(spawn_interrupt(Arc::clone(&state), Arc::clone(&cancel)));
         Self {
             inner: Arc::new(Inner {
+                cancel,
                 enabled,
                 state,
                 ticker: Mutex::new(None),
@@ -359,7 +364,8 @@ impl Indicator {
     }
 
     /// Marks the start of a turn.
-    pub fn begin_turn(&self) {
+    pub fn begin_turn(&self, cancel: impl FnOnce() + Send + 'static) {
+        *self.inner.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(cancel));
         {
             let mut state = self.inner.lock();
             let now = Instant::now();
@@ -471,6 +477,11 @@ impl Indicator {
 
     /// Stops the line at the end of a turn, clearing it if visible.
     pub fn finish(&self) {
+        self.inner
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(ticker) = self.inner.take_ticker() {
             ticker.abort();
         }
@@ -508,12 +519,22 @@ fn spawn_ticker(state: Arc<Mutex<IndicatorState>>) -> tokio::task::JoinHandle<()
     })
 }
 
-/// Clears the line before the process exits on Ctrl-C, the one path where no
-/// destructor runs.
-fn spawn_interrupt(state: Arc<Mutex<IndicatorState>>) -> tokio::task::JoinHandle<()> {
+/// First interrupt gives tools a chance to clean up. A second forces exit.
+fn spawn_interrupt(
+    state: Arc<Mutex<IndicatorState>>,
+    cancel: InterruptAction,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if let Some(action) = cancel.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                action();
+                write_stderr("\nCancelling. Press Ctrl-C again to force exit.\n");
+                continue;
+            }
             let mut state = lock(&state);
+            if state.enabled {
+                write_stderr("\x1b[?2004l");
+            }
             if let Some(clear) = state.finish() {
                 write_stderr(clear);
             }

@@ -406,6 +406,9 @@ Minimal runner extensions (unknown fields are tolerated only in non-strict
 validation). Validate traces with the reporter's default (non-strict) mode;
 strict mode rejects these extensions by design.
 
+Each `attempt-N.json` records the process exit, elapsed time, tool mode override, harness stop and progress separately. A resumed session contains cumulative usage. Guard exits can produce gradeable patches.
+
+- `script_tool_calls` counts script children separately from top-level calls.
 - `patch_path` is the saved `instances/<id>/patch.diff`, or null.
 - `empty_patch` is the empty-patch flag.
 - `tests_modified` and `modified_test_files` are the test-change detection.
@@ -419,7 +422,7 @@ strict mode rejects these extensions by design.
   null when nothing was found.
 - `test_runs` is the number of visible test commands the harness recognised;
   `tests_run` is `test_runs > 0`.
-- `test_last_status` is `passed`, `failed` or null; `failing_tests` is the
+- `test_last_status` can be passed, failed, stale, unknown or null; `failing_tests` is the
   latest run's parsed names and `test_excerpt` its short failure excerpt.
 - `verify_prompts` counts the injected pre-final messages in the session. It is
   0 or 1 in a normal run.

@@ -35,26 +35,48 @@ pub async fn wait_child(child: &mut Child) -> io::Result<ExitStatus> {
     }
 }
 
-/// Captures `stdout` and `stderr` to EOF and waits for `child` to exit.
-///
-/// Drop order mirrors Tokio's [`Child::wait_with_output`]: both stdio pipes are
-/// dropped after `try_join!` completes so the child cannot observe `EPIPE`
-/// before its exit status is collected.
-pub async fn wait_with_output(mut child: Child) -> io::Result<Output> {
-    async fn read_to_end<A: AsyncRead + Unpin>(io: &mut Option<A>) -> io::Result<Vec<u8>> {
-        let mut vec = Vec::new();
-        if let Some(io) = io.as_mut() {
-            io.read_to_end(&mut vec).await?;
+/// Drain to EOF even after reaching the limit so neither pipe blocks the child.
+/// Retained memory per stream is bounded by the head, tail and one read buffer.
+async fn capture<A: AsyncRead + Unpin>(io: &mut Option<A>, limit: usize) -> io::Result<Vec<u8>> {
+    use std::collections::VecDeque;
+    let Some(io) = io.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let head_size = limit / 5 * 3;
+    let tail_size = limit - head_size;
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut total = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = io.read(&mut buf).await?;
+        if n == 0 {
+            break;
         }
-        Ok(vec)
+        total += n as u64;
+        let prefix = (head_size - head.len()).min(n);
+        head.extend_from_slice(&buf[..prefix]);
+        let rest = &buf[prefix.max(n.saturating_sub(tail_size))..n];
+        tail.drain(..(tail.len() + rest.len()).saturating_sub(tail_size));
+        tail.extend(rest.iter().copied());
     }
+    let omitted = total - (head.len() + tail.len()) as u64;
+    if omitted > 0 {
+        head.extend_from_slice(format!("\n[... {omitted} bytes truncated ...]\n").as_bytes());
+    }
+    head.extend(tail);
+    Ok(head)
+}
 
+/// Hold both pipe handles until the child exits to avoid premature EPIPE.
+pub async fn wait_with_output(mut child: Child, limit: usize) -> io::Result<Output> {
+    let limit = limit.clamp(256, 8 * 1024 * 1024);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
     let status_fut = wait_child(&mut child);
-    let stdout_fut = read_to_end(&mut stdout_pipe);
-    let stderr_fut = read_to_end(&mut stderr_pipe);
+    let stdout_fut = capture(&mut stdout_pipe, limit);
+    let stderr_fut = capture(&mut stderr_pipe, limit);
 
     let (status, stdout, stderr) = tokio::try_join!(status_fut, stdout_fut, stderr_fut)?;
 
@@ -96,7 +118,9 @@ mod tests {
             .spawn()
             .expect("spawn command");
 
-        let out = wait_with_output(child).await.expect("wait_with_output");
+        let out = wait_with_output(child, 4096)
+            .await
+            .expect("wait_with_output");
         assert_eq!(out.status.code(), Some(7));
         assert!(String::from_utf8_lossy(&out.stdout).contains("out"));
         assert!(String::from_utf8_lossy(&out.stderr).contains("err"));
@@ -124,9 +148,12 @@ mod tests {
             .spawn()
             .expect("spawn large output command");
 
-        let out = wait_with_output(child).await.expect("wait_with_output");
+        let out = wait_with_output(child, 4096)
+            .await
+            .expect("wait_with_output");
         assert!(out.status.success());
-        assert!(out.stdout.len() >= 262_144);
+        assert!((4096..4200).contains(&out.stdout.len()));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("bytes truncated"));
     }
 
     #[tokio::test]
@@ -152,7 +179,7 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
 
-        let err = tokio::time::timeout(Duration::from_millis(40), wait_with_output(child))
+        let err = tokio::time::timeout(Duration::from_millis(40), wait_with_output(child, 4096))
             .await
             .expect_err("sleep should time out");
         let _ = err;

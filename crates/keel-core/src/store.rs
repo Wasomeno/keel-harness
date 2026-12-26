@@ -192,6 +192,20 @@ enum Record {
         at: u64,
         record: SubagentLogRecord,
     },
+    WorkspacePaths {
+        at: u64,
+        files: Vec<String>,
+    },
+    Effect {
+        at: u64,
+        id: String,
+        tool: String,
+        pending: bool,
+    },
+    Result {
+        at: u64,
+        data: serde_json::Value,
+    },
     ScriptTool {
         at: u64,
         record: ScriptToolRecord,
@@ -407,6 +421,7 @@ pub fn path_for(directory: &Path, id: &str) -> PathBuf {
 /// turn should not fail because the disk is full, but the caller can report it.
 #[derive(Debug)]
 pub struct SessionLog {
+    pending_effects: Mutex<std::collections::BTreeMap<String, String>>,
     path: PathBuf,
     file: Mutex<File>,
     failure: Mutex<Option<String>>,
@@ -431,6 +446,7 @@ impl SessionLog {
             file: Mutex::new(file),
             failure: Mutex::new(None),
             bash_cwd: Mutex::new(None),
+            pending_effects: Mutex::default(),
             pending_script_facts: ObservedFacts::default(),
         };
         log.write(&Record::Meta(meta.clone()))?;
@@ -474,6 +490,7 @@ impl SessionLog {
             file: Mutex::new(file),
             failure: Mutex::new(None),
             bash_cwd: Mutex::new(stored.bash_cwd),
+            pending_effects: Mutex::new(stored.pending_effects),
             pending_script_facts: stored.pending_script_facts,
         };
         Ok((log, stored.meta, stored.messages, stored.working_memory))
@@ -629,6 +646,46 @@ impl SessionLog {
 }
 
 impl crate::session::SessionSink for SessionLog {
+    fn pending_effects(&self) -> std::collections::BTreeMap<String, String> {
+        self.pending_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn effect(&self, id: &str, tool: &str, pending: bool) {
+        let mut effects = self
+            .pending_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending {
+            effects.insert(id.into(), tool.into());
+        } else {
+            effects.remove(id);
+        }
+        if let Err(error) = self.write(&Record::Effect {
+            at: now(),
+            id: id.into(),
+            tool: tool.into(),
+            pending,
+        }) {
+            self.note_failure(error);
+        }
+    }
+    fn result(&self, outcome: &crate::RunOutcome, mode: crate::ToolMode) {
+        let data = serde_json::json!({
+            "version":1,"tool_mode":mode,"turns":outcome.turns,
+            "stop":outcome.stop.as_str(),"usage":outcome.usage,
+            "compaction_usage":outcome.compaction_usage,"subagent_usage":outcome.subagent_usage,
+            "progress":outcome.progress,
+        });
+        if let Err(error) = self.write(&Record::Result { at: now(), data }) {
+            self.note_failure(error);
+        }
+    }
+
+    fn transcript_path(&self) -> Option<&Path> {
+        Some(self.path())
+    }
     fn message(&self, message: &Message) {
         self.record(message);
     }
@@ -647,6 +704,15 @@ impl crate::session::SessionSink for SessionLog {
 
     fn subagent(&self, record: &SubagentLogRecord) {
         if let Err(error) = self.append_subagent(record) {
+            self.note_failure(error);
+        }
+    }
+
+    fn workspace_paths(&self, files: &[String]) {
+        if let Err(error) = self.write(&Record::WorkspacePaths {
+            at: now(),
+            files: files.to_vec(),
+        }) {
             self.note_failure(error);
         }
     }
@@ -718,6 +784,7 @@ pub fn read_with_state(
 
 /// Everything a log holds besides its raw lines.
 struct StoredLog {
+    pending_effects: std::collections::BTreeMap<String, String>,
     meta: SessionMeta,
     messages: Vec<Message>,
     working_memory: Option<WorkingMemory>,
@@ -743,6 +810,7 @@ fn read_state_from(path: &Path, file: &File) -> Result<StoredLog, StoreError> {
     let mut messages = Vec::new();
     let mut working_memory = None;
     let mut bash_cwd = None;
+    let mut pending_effects = std::collections::BTreeMap::new();
     let mut pending_script_facts = ObservedFacts::default();
     let mut tail = LogTail::Complete;
     let mut bytes = Vec::new();
@@ -835,8 +903,26 @@ fn read_state_from(path: &Path, file: &File) -> Result<StoredLog, StoreError> {
                 working_memory = memory.map(|memory| *memory);
                 pending_script_facts.clear();
             }
-            Record::TestStatus { .. } | Record::Subagent { .. } => {}
+            Record::TestStatus { status, .. } => {
+                working_memory
+                    .get_or_insert_with(WorkingMemory::default)
+                    .merge_test_status(&status);
+            }
+            Record::Subagent { .. } | Record::Result { .. } => {}
+            Record::Effect {
+                id, tool, pending, ..
+            } => {
+                if pending {
+                    pending_effects.insert(id, tool);
+                } else {
+                    pending_effects.remove(&id);
+                }
+            }
             Record::BashCwd { cwd, .. } => bash_cwd = Some(PathBuf::from(cwd)),
+            Record::WorkspacePaths { files, .. } => pending_script_facts.merge(&ObservedFacts {
+                files,
+                commands: Vec::new(),
+            }),
             Record::ScriptTool { record, .. } => {
                 if !record.files.is_empty() || record.command.is_some() {
                     pending_script_facts.merge(&ObservedFacts {
@@ -856,6 +942,7 @@ fn read_state_from(path: &Path, file: &File) -> Result<StoredLog, StoreError> {
     }
 
     Ok(StoredLog {
+        pending_effects,
         meta: meta.ok_or_else(|| StoreError::MissingHeader {
             path: path.to_path_buf(),
         })?,
@@ -1062,9 +1149,17 @@ mod tests {
         log.append(&Message::user("legacy history")).unwrap();
         let original = fs::read(log.path()).unwrap();
         let err = SessionLog::create(dir.path(), &header).expect_err("exclusive create");
-        assert!(matches!(err, StoreError::Io { source, .. } if source.kind() == IoErrorKind::AlreadyExists));
+        assert!(
+            matches!(err, StoreError::Io { source, .. } if source.kind() == IoErrorKind::AlreadyExists)
+        );
         assert_eq!(fs::read(log.path()).unwrap(), original);
-        assert_eq!(SessionLog::open_with_state(dir.path(), &header.id).unwrap().2.len(), 1);
+        assert_eq!(
+            SessionLog::open_with_state(dir.path(), &header.id)
+                .unwrap()
+                .2
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1087,6 +1182,10 @@ mod tests {
             runs: 1,
             last_command: Some("python -m pytest".to_owned()),
             last_outcome: Some(crate::test_loop::TestOutcome::Failed),
+            unresolved: vec![],
+            shell_exit: None,
+            duration_ms: None,
+            checked_revision: None,
             failing_tests: vec!["tests/test_app.py::test_value".to_owned()],
             excerpt: Some("assert 1 == 2".to_owned()),
         })

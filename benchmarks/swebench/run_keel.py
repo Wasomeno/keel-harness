@@ -1559,6 +1559,7 @@ def parse_session_metrics(path: Path) -> dict[str, Any]:
     """Summarise a keel session JSONL.  Missing data stays ``None``."""
     turns = 0
     tool_calls = 0
+    script_tool_calls = 0
     input_tokens = 0
     output_tokens = 0
     reasoning_tokens = 0
@@ -1585,6 +1586,24 @@ def parse_session_metrics(path: Path) -> dict[str, Any]:
             if isinstance(record.get("model"), str):
                 model_version = record["model"]
             continue
+        if kind == "result":
+            data = record.get("data")
+            if isinstance(data, dict) and data.get("version") == 1:
+                stop = data.get("stop")
+                if isinstance(stop, str):
+                    stop_reason = "end_turn" if stop == "end" else stop
+                # Primary usage is already on assistant messages. Only add
+                # side requests once, at each completed run boundary.
+                for key in ("compaction_usage", "subagent_usage"):
+                    side = data.get(key)
+                    if isinstance(side, dict):
+                        input_tokens += int(side.get("input_tokens") or 0)
+                        output_tokens += int(side.get("output_tokens") or 0)
+                        reasoning_tokens += int(side.get("reasoning_tokens") or 0)
+            continue
+        if kind == "script_tool":
+            script_tool_calls += 1
+            continue
         if kind == "test_status":
             status = record.get("status")
             if not isinstance(status, dict):
@@ -1593,14 +1612,13 @@ def parse_session_metrics(path: Path) -> dict[str, Any]:
             if isinstance(runs, int) and runs >= 0:
                 test_runs = max(test_runs, runs)
             outcome = status.get("last_outcome")
-            if outcome in {"passed", "failed"}:
+            if outcome in {"passed", "failed", "unknown", "stale"}:
                 test_last_status = outcome
             names = status.get("failing_tests")
             if isinstance(names, list):
                 failing_tests = [name for name in names if isinstance(name, str)]
             excerpt = status.get("excerpt")
-            if isinstance(excerpt, str) and excerpt.strip():
-                test_excerpt = excerpt.strip()
+            test_excerpt = excerpt.strip() if isinstance(excerpt, str) and excerpt.strip() else None
             continue
         if kind != "message":
             continue
@@ -1633,6 +1651,7 @@ def parse_session_metrics(path: Path) -> dict[str, Any]:
     return {
         "turns": turns,
         "tool_calls": tool_calls,
+        "script_tool_calls": script_tool_calls,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "reasoning_tokens": reasoning_tokens,
@@ -1666,7 +1685,7 @@ def newest_session(run_instance_dir: Path) -> Path | None:
     candidates = [
         path
         for path in run_instance_dir.rglob("*.jsonl")
-        if path.is_file()
+        if path.is_file() and not any("subagent" in part for part in path.relative_to(run_instance_dir).parts[:-1])
     ]
     if not candidates:
         return None
@@ -1694,6 +1713,7 @@ def base_trace(
         "end_time": None,
         "turns": 0,
         "tool_calls": 0,
+        "script_tool_calls": 0,
         "input_tokens": 0,
         "output_tokens": 0,
         "reasoning_tokens": 0,
@@ -1950,6 +1970,20 @@ def summary_stop_label(result: CommandResult) -> str | None:
         ):
             label = candidate
     return label
+
+
+def is_harness_cut(result: CommandResult) -> bool:
+    """Recognize a completed CLI guard decision, even with the new exit code."""
+    if result.timed_out or result.returncode != 1:
+        return False
+    label = summary_stop_label(result)
+    if label not in {
+        "max_turns", "task_timeout", "stalled_no_progress", "stalled_repeated_call",
+        "stalled_test_failures_unshrunk", "premature_finish_no_changes",
+        "premature_finish_no_test",
+    }:
+        return False
+    return f"keel: turn did not complete ({label})" in result.stderr.splitlines()
 
 
 def max_turns_reached(result: CommandResult) -> bool:
@@ -2218,7 +2252,7 @@ def run_instance(
             trace["error"] = append_error(
                 trace["error"], f"keel timed out after {config.timeout}s"
             )
-        elif agent.returncode != 0 and not no_changes:
+        elif agent.returncode != 0 and not no_changes and not is_harness_cut(agent):
             failure_stop = True
             agent_failed = True
             trace["stop_reason"] = "error"
@@ -2283,7 +2317,7 @@ def run_instance(
                     trace["error"],
                     f"keel retry timed out after {config.timeout}s",
                 )
-            elif result.returncode != 0 and not is_no_changes_exit(result):
+            elif result.returncode != 0 and not is_no_changes_exit(result) and not is_harness_cut(result):
                 failure_stop = True
                 agent_failed = True
                 trace["stop_reason"] = "error"
@@ -2303,6 +2337,17 @@ def run_instance(
                 finalized = None
         trace["agent_attempts"] = len(attempts)
         write_agent_log(instance_dir / "agent.log", attempts)
+        # A retry resumes the same JSONL. Usage there is already cumulative.
+        # Keep process outcomes separate, without persisting raw prompts here.
+        for index, (_, attempt) in enumerate(attempts, 1):
+            result_path = instance_dir / f"attempt-{index}.json"
+            result_path.write_text(json.dumps({
+                "version": 1, "attempt": index, "task": instance.instance_id,
+                "exit": attempt.returncode, "timeout": attempt.timed_out,
+                "elapsed_s": attempt.duration_s, "tool_mode": config.tool_mode or "default",
+                "harness_stop": summary_stop_label(attempt),
+                "progress": parse_budget_report(attempt.stdout),
+            }, sort_keys=True) + "\n", encoding="utf-8")
 
         session_dir = instance_dir / "session"
         copied_session = docker.copy_out(name, CONTAINER_DATA_DIR, session_dir)
@@ -2971,7 +3016,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tool-mode",
-        choices=("code", "direct"),
+        choices=("code", "direct", "hybrid"),
         default=None,
         help="keel chat tool mode override (`code` or `direct`; default uses keel chat's default `code`)",
     )

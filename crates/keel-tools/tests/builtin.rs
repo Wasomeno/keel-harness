@@ -736,9 +736,10 @@ async fn bash_times_out() {
     let outcome = run(&registry, "bash", json!({"command": "sleep 5"}), &context).await;
 
     assert!(outcome.is_error);
+    assert!(outcome.effect_unknown);
     assert_eq!(
         outcome.text,
-        "timed out after 100ms: bash was running `sleep 5`; this is the harness cap, \
+        "Effect unknown. Do not repeat this operation; verify its state first. timed out after 100ms: bash was running `sleep 5`; this is the harness cap, \
          so shorten the command (raising timeout_ms will not help)"
     );
 }
@@ -764,9 +765,10 @@ async fn bash_timeout_suggests_raising_timeout_below_the_cap() {
     .await;
 
     assert!(outcome.is_error);
+    assert!(outcome.effect_unknown);
     assert_eq!(
         outcome.text,
-        "timed out after 100ms: bash was running `sleep 5`; shorten the command, \
+        "Effect unknown. Do not repeat this operation; verify its state first. timed out after 100ms: bash was running `sleep 5`; shorten the command, \
          or raise timeout_ms (the harness cap is 5s)"
     );
 }
@@ -858,7 +860,11 @@ async fn search_without_context_keeps_the_existing_format() {
 
 #[tokio::test]
 async fn search_defaults_to_twenty_five_matches_and_can_be_expanded() {
-    if std::process::Command::new("rg").arg("--version").output().is_err() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("skipping: rg is not installed");
         return;
     }

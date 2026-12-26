@@ -155,10 +155,13 @@ async fn a_bug_fix_that_runs_the_test_passes_and_records_both_runs() {
         .unwrap();
 
     assert_eq!(outcome.stop, RunStop::EndTurn);
-    assert_eq!(prompts, 1);
+    assert_eq!(prompts, 0);
     let status = harness.test_status();
     assert_eq!(status.runs, 2, "the first run failed and the second passed");
     assert_eq!(status.last_outcome, Some(TestOutcome::Passed));
+    assert_eq!(status.shell_exit, Some(0));
+    assert!(status.checked_revision.is_some());
+    assert!(status.duration_ms.is_some());
     assert!(
         status.failing_tests.is_empty(),
         "a later pass clears the name"
@@ -167,11 +170,11 @@ async fn a_bug_fix_that_runs_the_test_passes_and_records_both_runs() {
         std::fs::read_to_string(directory.path().join("value.txt")).unwrap(),
         "2\n"
     );
-    assert_eq!(provider.request_count().await, 5);
+    assert_eq!(provider.request_count().await, 4);
 
     let history = harness.session().history();
     assert!(
-        history
+        !history
             .iter()
             .any(|message| message.text().starts_with(VERIFY_PROMPT_PREFIX))
     );

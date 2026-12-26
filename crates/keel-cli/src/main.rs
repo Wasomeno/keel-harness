@@ -1,6 +1,6 @@
 mod indicator;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,7 +35,9 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(message) = run(args).await {
         let _ = writeln!(io::stderr(), "keel: {message}");
-        let code = if message.starts_with(NO_CHANGES_MARKER) {
+        let code = if message == "interrupted" {
+            130
+        } else if message.starts_with(NO_CHANGES_MARKER) {
             REQUIRE_CHANGES_EXIT
         } else {
             1
@@ -942,20 +944,22 @@ fn cache_from_env() -> Result<Option<CachePolicy>, String> {
 fn parse_tool_mode(value: &str) -> Result<ToolMode, String> {
     if value.eq_ignore_ascii_case("code") {
         Ok(ToolMode::CodeV1)
+    } else if value.eq_ignore_ascii_case("hybrid") {
+        Ok(ToolMode::Hybrid)
     } else if value.eq_ignore_ascii_case("direct") {
         Ok(ToolMode::Direct)
     } else {
         Err(format!(
-            "--tool-mode expects `code` or `direct`, got `{value}`"
+            "--tool-mode expects `code`, `direct` or `hybrid`, got `{value}`"
         ))
     }
 }
 
 fn tool_mode_from_env() -> Result<Option<ToolMode>, String> {
     match std::env::var("KEEL_TOOL_MODE") {
-        Ok(value) => parse_tool_mode(&value)
-            .map(Some)
-            .map_err(|_| format!("KEEL_TOOL_MODE must be `code` or `direct`, got `{value}`")),
+        Ok(value) => parse_tool_mode(&value).map(Some).map_err(|_| {
+            format!("KEEL_TOOL_MODE must be `code`, `direct` or `hybrid`, got `{value}`")
+        }),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err("KEEL_TOOL_MODE is not valid UTF-8".to_owned())
@@ -1093,7 +1097,11 @@ async fn chat(args: &[String]) -> Result<(), String> {
         None => tool_mode_from_env()?,
     };
     let task_deadline = task_deadline_from_env()?;
-    let budget = budget_config_from_args(&chat)?;
+    let mut budget = budget_config_from_args(&chat)?;
+    if plan_mode {
+        budget.premature_finish = false;
+        budget.reserve_turns = 0;
+    }
     let max_subagent_depth = match chat.max_subagent_depth {
         Some(depth) => Some(depth),
         None => max_subagent_depth_from_env()?,
@@ -1101,7 +1109,9 @@ async fn chat(args: &[String]) -> Result<(), String> {
     let subagents_enabled = subagents_requested(chat.subagents);
 
     let catalog = load_catalog();
-    let workspace = Workspace::open(&chat.workspace).map_err(|error| error.to_string())?;
+    let workspace = Workspace::open(&chat.workspace)
+        .map_err(|error| error.to_string())?
+        .with_observed_diffs();
     let workspace_root = workspace.root().to_path_buf();
     let mut registry = builtin::registry();
     let jobs_requested = jobs_requested(chat.jobs);
@@ -1127,11 +1137,12 @@ async fn chat(args: &[String]) -> Result<(), String> {
     let tools: Arc<ToolRegistry> = Arc::new(registry);
 
     let indicator = Indicator::new(mcp_requested);
+    let grants = ReadGrants::default();
     let permissions = if chat.yes {
         PermissionGate::AllowAll
     } else {
         let (gate, receiver) = PermissionGate::ask();
-        spawn_permission_prompter(receiver, indicator.clone());
+        spawn_permission_prompter(receiver, indicator.clone(), grants.clone());
         gate
     };
 
@@ -1351,13 +1362,20 @@ async fn chat(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(prompt) = chat.prompt {
+        let baseline = chat
+            .require_changes
+            .then(|| workspace_state(&workspace_root))
+            .transpose()?;
         let result = run_turn(&mut harness, &prompt, &indicator).await;
         report_log_failure(&log);
         let stop = result?;
         if chat.test_loop {
             print_test_status(&harness);
         }
-        if chat.require_changes {
+        if stop == RunStop::Cancelled {
+            return Err("interrupted".to_owned());
+        }
+        if let Some(before) = baseline {
             match stop {
                 RunStop::Failed => {
                     return Err(
@@ -1373,7 +1391,12 @@ async fn chat(args: &[String]) -> Result<(), String> {
                 }
                 // Preserve the dedicated exit 3 for the benchmark's
                 // unchanged-workspace retry, even if the guard cut the turn.
-                _ => require_workspace_changes(&workspace_root)?,
+                _ if workspace_state(&workspace_root)? == before => {
+                    return Err(format!(
+                        "{NO_CHANGES_MARKER}; retry once with a prompt that asks for the required edit"
+                    ));
+                }
+                _ => {}
             }
         }
         if stop.is_harness_cut() {
@@ -1382,6 +1405,7 @@ async fn chat(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let mut retry_allowed = false;
     loop {
         io::stdout()
             .write_all(b"> ")
@@ -1393,7 +1417,7 @@ async fn chat(args: &[String]) -> Result<(), String> {
                 }
                 .to_string()
             })?;
-        let Some(line) = read_line() else {
+        let Some(line) = read_prompt() else {
             break;
         };
         let line = line.trim();
@@ -1412,7 +1436,91 @@ async fn chat(args: &[String]) -> Result<(), String> {
             }
             continue;
         }
-        run_turn(&mut harness, line, &indicator).await?;
+        let input = match line {
+            "/status" => {
+                eprintln!(
+                    "Session {session_id} | {:?} | plan {} | {} messages",
+                    tool_mode,
+                    harness.plan_mode(),
+                    harness.session().history.len()
+                );
+                print_test_status(&harness);
+                for (id, tool) in harness.pending_effects() {
+                    eprintln!("Uncertain {tool:?} {id}. Verify independently, then /resolve {id}");
+                }
+                continue;
+            }
+            "/diff" => {
+                let output = std::process::Command::new("git")
+                    .current_dir(&workspace_root)
+                    .args([
+                        "--no-pager",
+                        "--no-optional-locks",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--stat",
+                        "HEAD",
+                        "--",
+                        ".",
+                    ])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                for line in String::from_utf8_lossy(if output.status.success() {
+                    &output.stdout
+                } else {
+                    &output.stderr
+                })
+                .lines()
+                {
+                    eprintln!("{}", line.escape_debug());
+                }
+                continue;
+            }
+            "/grants" => {
+                for grant in grants.lock().unwrap().iter() {
+                    eprintln!("{grant:?}");
+                }
+                continue;
+            }
+            "/revoke" => {
+                grants.lock().unwrap().clear();
+                eprintln!("Cleared session read grants.");
+                continue;
+            }
+            _ if line.starts_with("/resolve ") => {
+                if harness.resolve_effect(line[9..].trim()) {
+                    eprintln!("Marked independently verified.");
+                } else {
+                    eprintln!("Unknown effect ID. See /status.");
+                }
+                continue;
+            }
+            "/retry" if retry_allowed => {
+                "Continue the previous incomplete task. Inspect the current state before retrying. Do not repeat actions with uncertain effects."
+            }
+            "/retry" => {
+                eprintln!("No incomplete turn to retry.");
+                continue;
+            }
+            "/help" => {
+                eprintln!(
+                    "/status  /diff (tracked changes)  /retry  /paste (end with /send)  /plan  /grants  /revoke  /exit"
+                );
+                continue;
+            }
+            _ => line,
+        };
+        let stop = run_turn(&mut harness, input, &indicator).await?;
+        if stop == RunStop::Cancelled {
+            report_log_failure(&log);
+            return Err("interrupted".to_owned());
+        }
+        retry_allowed = stop.is_harness_cut();
     }
     report_log_failure(&log);
     Ok(())
@@ -1440,62 +1548,161 @@ fn print_test_status(harness: &Harness) {
         .last_outcome
         .map(|outcome| outcome.as_str())
         .unwrap_or("unknown");
+    if !status.unresolved.is_empty() {
+        eprintln!("[tests] unresolved checks: {:?}", status.unresolved);
+    }
     let failing = if status.failing_tests.is_empty() {
         String::new()
     } else {
-        format!("; failing: {}", status.failing_tests.join(", "))
+        format!(
+            "; failing: {}",
+            status.failing_tests.join(", ").escape_debug()
+        )
+    };
+    let shell_note = match status.shell_exit {
+        Some(code) if (outcome == "failed" && code == 0) || matches!(code, 126 | 127) => {
+            format!("; shell exit {code}")
+        }
+        _ => String::new(),
     };
     eprintln!(
-        "[tests] {} visible test run(s); last {}{}",
-        status.runs, outcome, failing
+        "[tests] {} visible test run(s); last {outcome}{shell_note}{failing}",
+        status.runs
     );
 }
 
-/// One-shot guard: the workspace must show a change after the turn.
-///
-/// The check is exactly `git status --short` in the workspace, so untracked
-/// files count. A non-repository is an error, not an empty run: the caller
-/// asked for a git-backed change check.
-fn require_workspace_changes(root: &std::path::Path) -> Result<(), String> {
-    // Disable repo-local fsmonitor, hooks, and pager so a `.git/config` edited
-    // inside a sandboxed turn cannot execute commands in the unsandboxed keel
-    // process.
-    let output = std::process::Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "status",
-            "--short",
-        ])
-        .output()
-        .map_err(|error| {
-            format!(
-                "--require-changes: could not run git status in {}: {error}",
-                root.display()
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "--require-changes: git status failed in {}: {}",
-            root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+/// Include dirty contents, since the same status code can describe different edits.
+fn workspace_state(root: &std::path::Path) -> Result<u64, String> {
+    use std::hash::{Hash, Hasher};
+    use std::io::Read;
+    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let output = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .map_err(|err| format!("--require-changes: git: {err}"))?;
+        // A newly initialized repository has no committed tree yet.
+        if args.starts_with(&["rev-parse", "--verify", "--quiet"])
+            && output.status.code() == Some(1)
+        {
+            return Ok(Vec::new());
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "--require-changes: git {} failed in {}: {}",
+                args[0],
+                root.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(output.stdout)
+    };
+    let status = git(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+        ".",
+    ])?;
+    let prefix = git(&["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.strip_suffix(b"\n").unwrap_or(&prefix);
+    let ws = Workspace::open(root).map_err(|e| e.to_string())?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    // Compare the committed subtree as well as uncommitted edits.
+    let subtree = format!(
+        "HEAD:{}",
+        std::str::from_utf8(prefix)
+            .map_err(|_| "--require-changes: invalid workspace prefix")?
+            .trim_end_matches('/')
+    );
+    git(&["rev-parse", "--verify", "--quiet", &subtree])?.hash(&mut hash);
+    let mut remaining = 256 * 1024 * 1024u64;
+    for entry in status.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let rel_bytes = entry
+            .get(3..)
+            .and_then(|p| p.strip_prefix(prefix))
+            .ok_or("--require-changes: invalid Git path")?;
+        let is_ignored_cache = rel_bytes.split(|b| *b == b'/').any(|part| {
+            std::str::from_utf8(part).is_ok_and(|name| {
+                matches!(
+                    name,
+                    "__pycache__"
+                        | ".pytest_cache"
+                        | ".mypy_cache"
+                        | ".ruff_cache"
+                        | ".hypothesis"
+                        | "htmlcov"
+                        | "build"
+                        | "dist"
+                        | ".next"
+                        | ".cache"
+                        | "coverage"
+                        | "node_modules"
+                        | "target"
+                        | ".venv"
+                        | ".DS_Store"
+                        | ".coverage"
+                ) || name.ends_with(".egg-info")
+                    || name.ends_with(".pyc")
+                    || name.ends_with(".pyo")
+                    || name.ends_with("-wal")
+                    || name.ends_with("-shm")
+            })
+        });
+        if is_ignored_cache && entry.starts_with(b"??") {
+            continue;
+        }
+        entry.hash(&mut hash);
+        #[cfg(unix)]
+        let full_path = {
+            use std::os::unix::ffi::OsStrExt;
+            root.join(std::ffi::OsStr::from_bytes(rel_bytes))
+        };
+        #[cfg(not(unix))]
+        let full_path = root.join(
+            std::str::from_utf8(rel_bytes).map_err(|_| "--require-changes: invalid Git path")?,
+        );
+        match full_path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => std::fs::read_link(&full_path)
+                .map_err(|e| e.to_string())?
+                .hash(&mut hash),
+            Ok(meta) if meta.is_file() => {
+                let mut file = if let Some(path) = std::str::from_utf8(rel_bytes).ok() {
+                    ws.open_existing(path).map_err(|e| e.to_string())?
+                } else {
+                    std::fs::File::open(&full_path).map_err(|e| e.to_string())?
+                };
+                let mut buf = [0; 16384];
+                loop {
+                    let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    remaining = remaining
+                        .checked_sub(n as u64)
+                        .ok_or("--require-changes: dirty files exceed 256 MiB scan limit")?;
+                    hash.write(&buf[..n]);
+                }
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
     }
-    if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-        return Err(format!(
-            "{NO_CHANGES_MARKER}; retry once with a prompt that asks for the required edit"
-        ));
-    }
-    Ok(())
+    Ok(hash.finish())
 }
 
 fn find_session(
@@ -1669,9 +1876,14 @@ async fn run_turn(
     indicator: &Indicator,
 ) -> Result<RunStop, String> {
     let cancel = harness.cancellation_token();
+    let defer_answer = harness.test_loop_enabled();
+    let compact_activity = io::stderr().is_terminal() && !env_flag("KEEL_VERBOSE");
     let mut write_error: Option<OutputWriteError> = None;
     let mut wrote_text = false;
-    indicator.begin_turn();
+    let mut deferred_turn_text = String::new();
+    let mut last_deferred_text = String::new();
+    let interrupt = cancel.clone();
+    indicator.begin_turn(move || interrupt.cancel());
 
     let result = harness
         .run(input, |event| {
@@ -1680,15 +1892,25 @@ async fn run_turn(
             }
             match event {
                 RunEvent::Model(LlmEvent::Start { .. }) => {
+                    deferred_turn_text.clear();
                     // A retry opens a new request after the backoff; stop reading
                     // as "retrying" once the attempt is actually in flight.
                     indicator.model_started();
                 }
                 RunEvent::Model(LlmEvent::TextDelta { delta, .. }) => {
+                    if defer_answer {
+                        deferred_turn_text.push_str(delta);
+                        return;
+                    }
                     if check_output_write(&mut write_error, "stdout", indicator.text(delta), || {
                         cancel.cancel();
                     }) {
                         wrote_text = true;
+                    }
+                }
+                RunEvent::TurnFinished { .. } => {
+                    if defer_answer && !deferred_turn_text.trim().is_empty() {
+                        last_deferred_text = std::mem::take(&mut deferred_turn_text);
                     }
                 }
                 RunEvent::Model(LlmEvent::Warning(message)) => {
@@ -1747,10 +1969,11 @@ async fn run_turn(
                             return;
                         }
                     }
+                    let summary = summary.strip_prefix("bash: ").unwrap_or(summary);
                     if check_output_write(
                         &mut write_error,
                         "stderr",
-                        indicator.stderr_line(format_args!("[tool] {name}: {summary}")),
+                        indicator.stderr_line(format_args!("[tool] {name}: {}",summary.escape_debug())),
                         || cancel.cancel(),
                     ) {
                         indicator.tool_started(name);
@@ -1759,16 +1982,23 @@ async fn run_turn(
                 RunEvent::ToolFinished {
                     name,
                     is_error,
-                    preview,
+                    preview, effect_unknown, duration_ms, observed_file_change, summarizes_children,
                     ..
                 } => {
+                    if compact_activity && !is_error && !effect_unknown && (summarizes_children || preview=="result retained inside script") {
+                        indicator.tool_finished(name);
+                        return;
+                    }
+                    if effect_unknown {eprintln!("Effect unknown. Verify before retrying. See /status.");}
+                    let elapsed = duration_ms.map(|ms|format!(" ({ms}ms)")).unwrap_or_default();
+                    let change = observed_file_change.map(|file|format!(" | changed {:?}",file.path)).unwrap_or_default();
                     let label = if is_error { "error" } else { "ok" };
                     if check_output_write(
                         &mut write_error,
                         "stderr",
                         indicator.stderr_line(format_args!(
-                            "[{name} {label}] {}",
-                            preview.replace('\n', " ")
+                            "[{name} {label}] {}{change}{elapsed}",
+                            preview.replace('\n', " ").escape_debug()
                         )),
                         || cancel.cancel(),
                     ) {
@@ -1825,7 +2055,7 @@ async fn run_turn(
                         }
                     }
                     let detail = if !tests_run {
-                        "no visible test ran".to_owned()
+                        "no current conclusive test result".to_owned()
                     } else if last_failed && failing_tests == 0 {
                         "visible tests ran; the last run failed without a parsed failure list"
                             .to_owned()
@@ -1966,6 +2196,20 @@ async fn run_turn(
         }
     };
 
+    if defer_answer {
+        let last_text = outcome.last.as_ref().map(Message::text).unwrap_or_default();
+        let fallback = if !last_text.is_empty() {
+            last_text.as_str()
+        } else if outcome.stop != RunStop::EndTurn && !last_deferred_text.is_empty() {
+            last_deferred_text.as_str()
+        } else {
+            ""
+        };
+        if !fallback.is_empty() {
+            indicator.text(fallback).map_err(|e| e.to_string())?;
+            wrote_text = true;
+        }
+    }
     let finish_write = |stream: &'static str, write_result: io::Result<()>| -> Result<(), String> {
         write_result.map_err(|source| {
             indicator.finish();
@@ -2048,16 +2292,50 @@ async fn run_turn(
     Ok(outcome.stop)
 }
 
+type ReadGrants = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;
+
 fn spawn_permission_prompter(
     mut receiver: tokio::sync::mpsc::Receiver<PermissionRequest>,
     indicator: Indicator,
+    grants: ReadGrants,
 ) {
-    tokio::spawn(async move {
-        while let Some(request) = receiver.recv().await {
+    // An interrupted terminal read must not keep Tokio shutdown waiting.
+    std::thread::spawn(move || {
+        while let Some(request) = receiver.blocking_recv() {
+            if request.responder.is_closed() {
+                continue;
+            }
+            let grant = (request.tool == "read")
+                .then(|| format!("{} {}", request.summary, request.arguments));
+            if grant
+                .as_ref()
+                .is_some_and(|key| grants.lock().unwrap().contains(key))
+            {
+                request.respond(PermissionDecision::Allow);
+                continue;
+            }
             indicator.suspend();
             eprintln!();
-            eprintln!("[permission] {}: {}", request.tool, request.summary);
-            let answer = tokio::task::spawn_blocking(|| {
+            eprintln!(
+                "[permission] {}: {}",
+                request.tool.escape_debug(),
+                request.summary.escape_debug()
+            );
+            if let Some(command) = request.arguments.get("command").and_then(|v| v.as_str()) {
+                for (i, line) in command.split('\n').enumerate() {
+                    eprintln!("  {:>3} | {}", i + 1, line.escape_debug());
+                }
+            }
+            if !io::stdin().is_terminal() {
+                eprintln!("keel: approval requires an interactive terminal. Denying this action.");
+                indicator.resume();
+                request.respond(PermissionDecision::deny("no interactive terminal"));
+                continue;
+            }
+            let answer = {
+                if grant.is_some() {
+                    eprintln!("Type session to allow this exact read for the session.");
+                }
                 eprint!("allow? [y/N] ");
                 let _ = io::stderr().flush();
                 let mut line = String::new();
@@ -2065,10 +2343,16 @@ fn spawn_permission_prompter(
                     .read_line(&mut line)
                     .map(|_| line)
                     .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
+            };
             indicator.resume();
+            if let Some(key) = grant
+                && answer.trim() == "session"
+                && !request.responder.is_closed()
+            {
+                grants.lock().unwrap().insert(key);
+                request.respond(PermissionDecision::Allow);
+                continue;
+            }
 
             let decision = if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 PermissionDecision::Allow
@@ -2087,6 +2371,52 @@ fn parse_plan_command(line: &str, current: bool) -> Option<bool> {
         "/plan off" => Some(false),
         _ => None,
     }
+}
+
+struct BracketedPasteGuard(bool);
+
+impl Drop for BracketedPasteGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            print!("\x1b[?2004l");
+            let _ = io::stdout().flush();
+        }
+    }
+}
+
+fn read_prompt() -> Option<String> {
+    let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if tty {
+        print!("\x1b[?2004h");
+        let _ = io::stdout().flush();
+    }
+    let _guard = BracketedPasteGuard(tty);
+    let mut input = read_line();
+    if let Some(text) = &mut input {
+        if text.trim() == "/paste" {
+            text.clear();
+            loop {
+                let Some(line) = read_line() else {
+                    text.clear();
+                    break;
+                };
+                if line.trim() == "/send" {
+                    break;
+                }
+                text.push_str(&line);
+            }
+        } else if text.contains("\x1b[200~") {
+            while !text.contains("\x1b[201~") {
+                let Some(line) = read_line() else {
+                    text.clear();
+                    break;
+                };
+                text.push_str(&line);
+            }
+            *text = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+        }
+    }
+    input
 }
 
 fn read_line() -> Option<String> {
@@ -2186,7 +2516,7 @@ usage:
                                   [--workspace DIR] [--mcp] [--hooks] [--jobs] [--web] [--subagents] [--max-subagent-depth N] [--sandbox | --no-sandbox] [--plan]
                                   [--cache auto|none] [--no-instructions]
                                   [--max-turns N] [--max-attempts N]
-                                  [--require-changes] [--test-loop] [--tool-mode code|direct]
+                                  [--require-changes] [--test-loop] [--tool-mode code|direct|hybrid]
                                   [--budget-discipline] [--expect-tests] [--openai-oauth]
                                   [--max-tokens N] [--temperature F] [--yes]
   keel sessions [--project DIR] [ID]
@@ -2234,12 +2564,14 @@ chat:
   --require-changes, a run that leaves `git status --short` empty exits 3 with
   a retry hint, so a benchmark adapter can re-prompt once. A failed or
   cancelled turn is still an error, not an empty run. One-shot runs cut by a
-  harness limit also exit nonzero and preserve any partial report. The check is exactly
-  `git status --short`: untracked files count and ignored files do not.
+  harness limit also exit nonzero and preserve any partial report. The guard compares Git state and dirty file contents before and after the turn.
+  Interactive commands include /status, /diff, /retry, /plan, /paste (end with
+  /send), /grants, /revoke and /resolve ID after independent verification.
+  Piped input cannot grant permission. A session grant covers one exact read.
   --test-loop tracks visible `bash` test commands (pytest, cargo
   test, make test, and similar runners), records the latest failing test names
   and a short excerpt in the session log, and injects one pre-final message at
-  the first EndTurn asking what changed, what ran and what is still unverified.
+  the first EndTurn without a current clean result. A later edit makes earlier checks stale.
   If no visible test ran, that message asks for one. The default chat path does
   not inject it; benchmark adapters opt in.
 
@@ -2346,7 +2678,7 @@ environment:
   OS sandbox          KEEL_SANDBOX=0|1 (default: on for supported Unix hosts; --sandbox / --no-sandbox)
   strict OS sandbox   KEEL_SANDBOX_STRICT=1 (Linux: fail closed if user namespaces are blocked)
   plan mode           KEEL_PLAN=1 (same as --plan; read-only tools plus read-only/no-network bash)
-  tool mode           KEEL_TOOL_MODE=code|direct (default: code for new sessions; same as --tool-mode)
+  tool mode           KEEL_TOOL_MODE=code|direct|hybrid (default: code for new sessions; same as --tool-mode)
   subagents           KEEL_SUBAGENTS=1 (same as --subagents; registers the `agent` delegation tool)
   subagent depth      KEEL_SUBAGENT_MAX_DEPTH (default 1, capped at 3; same as --max-subagent-depth)
   job deadline        KEEL_TASK_DEADLINE_MS (Unix jobs; caps per-job timeouts

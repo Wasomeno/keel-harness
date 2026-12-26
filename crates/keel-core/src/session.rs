@@ -45,6 +45,17 @@ use crate::working_memory::{ObservedFacts, WORKING_MEMORY_HEADER, WorkingMemory,
 pub trait SessionSink: Send + Sync + std::fmt::Debug {
     fn message(&self, message: &Message);
 
+    fn pending_effects(&self) -> std::collections::BTreeMap<String, String> {
+        Default::default()
+    }
+    fn effect(&self, _id: &str, _tool: &str, _pending: bool) {}
+    fn result(&self, _outcome: &crate::RunOutcome, _mode: crate::ToolMode) {}
+
+    /// Exclude the active transcript from change and verification checks.
+    fn transcript_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// One compaction replaced the history with `messages`. The record holds
     /// both the summary and the replacement view; the sink appends it without
     /// touching earlier bytes. The default is a no-op for sinks that only care
@@ -58,6 +69,8 @@ pub trait SessionSink: Send + Sync + std::fmt::Debug {
     /// A child subagent finished execution. The default is a no-op for sinks
     /// that only care about messages.
     fn subagent(&self, _record: &SubagentLogRecord) {}
+
+    fn workspace_paths(&self, _paths: &[String]) {}
 
     /// A script child completed or was refused, outside model history.
     fn script_tool(&self, _record: &ScriptToolRecord) {}
@@ -220,6 +233,10 @@ impl Session {
             working_memory: None,
             pending_script_facts: ObservedFacts::default(),
         }
+    }
+
+    pub(crate) fn event_sink(&self) -> Option<&dyn SessionSink> {
+        self.sink.as_deref()
     }
 
     /// Records every message as it enters history. The sink is not used to
@@ -398,6 +415,10 @@ impl Session {
         self.compaction_usage += usage;
     }
 
+    pub(crate) fn transcript_path(&self) -> Option<&std::path::Path> {
+        self.sink.as_ref()?.transcript_path()
+    }
+
     /// The latest visible-test result the harness tracked, if any.
     pub fn test_status(&self) -> &TestStatus {
         &self.test_status
@@ -470,11 +491,42 @@ impl Session {
         history
     }
 
+    pub(crate) fn invalidate_tests(&mut self) {
+        if self.test_status.runs == 0
+            || self.test_status.last_outcome == Some(crate::TestOutcome::Stale)
+        {
+            return;
+        }
+        self.test_status.last_outcome = Some(crate::TestOutcome::Stale);
+        if let Some(memory) = &mut self.working_memory {
+            memory.merge_test_status(&self.test_status);
+        }
+        if let Some(sink) = &self.sink {
+            sink.test_status(&self.test_status);
+        }
+    }
+
     /// Records one visible test run and tells the sink. Compaction reads this
     /// status directly, so the latest failure survives a history cut even when
     /// the summarizer leaves it out.
     pub fn note_test_run(&mut self, run: TestRun) {
+        self.note_test_evidence(run, None, None, None);
+    }
+
+    pub(crate) fn note_test_evidence(
+        &mut self,
+        run: TestRun,
+        shell_exit: Option<i32>,
+        duration_ms: Option<u64>,
+        revision: Option<u64>,
+    ) {
         self.test_status.record(run);
+        self.test_status.shell_exit = shell_exit;
+        self.test_status.duration_ms = duration_ms;
+        self.test_status.checked_revision = revision;
+        if let Some(memory) = &mut self.working_memory {
+            memory.merge_test_status(&self.test_status);
+        }
         if let Some(sink) = &self.sink {
             sink.test_status(&self.test_status);
         }
@@ -485,6 +537,16 @@ impl Session {
         if let Some(sink) = &self.sink {
             sink.subagent(record);
         }
+    }
+
+    pub(crate) fn note_workspace_paths(&mut self, files: Vec<String>) {
+        if let Some(sink) = &self.sink {
+            sink.workspace_paths(&files);
+        }
+        self.pending_script_facts.merge(&ObservedFacts {
+            files,
+            commands: Vec::new(),
+        });
     }
 
     pub(crate) fn note_script_tool(&mut self, record: &ScriptToolRecord) {
@@ -865,11 +927,13 @@ impl Session {
             // could produce warnings this path does not surface. Send no cache
             // fields unless the caller explicitly pinned a conversation cache
             // routing key (e.g. xAI sticky routing).
-            .cache(if !self.cache.is_none() && self.prompt_cache_key.is_some() {
-                CachePolicy::Auto
-            } else {
-                CachePolicy::None
-            })
+            .cache(
+                if !self.cache.is_none() && self.prompt_cache_key.is_some() {
+                    CachePolicy::Auto
+                } else {
+                    CachePolicy::None
+                },
+            )
             .max_output_tokens(summary_output_tokens);
         if !self.cache.is_none() {
             if let Some(key) = &self.prompt_cache_key {

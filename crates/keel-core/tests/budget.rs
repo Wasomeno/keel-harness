@@ -423,6 +423,8 @@ async fn a_sphinx_shaped_first_empty_attempt_does_not_block_the_retry() {
 
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("tests")).unwrap();
+    std::fs::write(directory.path().join("tests/test_value.py"),
+        "import unittest, pathlib\nclass TestValue(unittest.TestCase):\n    def test_value(self): self.assertEqual(pathlib.Path('value.txt').read_text().strip(), '2')\n").unwrap();
     let provider = FauxProvider::start(vec![
         answer_turn("I could not find anything to change."),
         write_turn("call_1", "value.txt", "2\n"),

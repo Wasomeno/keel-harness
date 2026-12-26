@@ -246,6 +246,7 @@ CANONICAL_FAILURE_TAGS = {
 }
 
 TRACE_EXTENSION_FIELDS = (
+    "script_tool_calls",
     "patch_path",
     "empty_patch",
     "tests_modified",
@@ -278,7 +279,7 @@ def assert_canonical_trace(testcase: unittest.TestCase, record: dict) -> None:
     testcase.assertEqual(
         set(record),
         set(CANONICAL_TRACE_FIELDS) | set(TRACE_EXTENSION_FIELDS),
-        "traces must carry the canonical fields and exactly the twenty-four extensions",
+        "traces must carry the canonical fields and exactly the documented extensions",
     )
     testcase.assertEqual(record["schema_version"], "1.0")
     testcase.assertIs(type(record["agent_attempts"]), int)
@@ -299,7 +300,7 @@ def assert_canonical_trace(testcase: unittest.TestCase, record: dict) -> None:
     testcase.assertGreaterEqual(record["test_runs"], 0)
     testcase.assertIs(type(record["tests_run"]), bool)
     testcase.assertEqual(record["tests_run"], record["test_runs"] > 0)
-    testcase.assertIn(record["test_last_status"], {None, "passed", "failed"})
+    testcase.assertIn(record["test_last_status"], {None, "passed", "failed", "unknown", "stale"})
     testcase.assertIsInstance(record["failing_tests"], list)
     testcase.assertTrue(
         all(isinstance(name, str) and name for name in record["failing_tests"])
@@ -1464,6 +1465,49 @@ class InstanceLoadingTests(unittest.TestCase):
 
 
 class SessionAndTraceTests(unittest.TestCase):
+    def test_cut_exit_requires_the_matching_cli_diagnostic(self) -> None:
+        for label in ("max_turns", "task_timeout", "stalled_no_progress",
+                      "stalled_repeated_call", "stalled_test_failures_unshrunk",
+                      "premature_finish_no_changes", "premature_finish_no_test"):
+            stdout = f"[{label}] turns 4 in 1 out 1\n"
+            stderr = f"keel: turn did not complete ({label})\n"
+            self.assertTrue(runner.is_harness_cut(runner.CommandResult((), 1, stdout, stderr)))
+            for code, error in ((1, "provider failed"), (3, stderr), (0, stderr)):
+                self.assertFalse(runner.is_harness_cut(runner.CommandResult((), code, stdout, error)))
+            self.assertFalse(runner.is_harness_cut(runner.CommandResult((), 1, stdout, stderr, timed_out=True)))
+
+    def test_side_usage_counted_once_across_resumed_runs(self) -> None:
+        records = [
+            {"type": "message", "message": {"role": "assistant", "usage": {"input_tokens": 10}}},
+            {"type": "result", "data": {"version": 1, "stop": "max_turns",
+                "usage": {"input_tokens": 10}, "compaction_usage": {"input_tokens": 2}}},
+            {"type": "message", "message": {"role": "assistant", "usage": {"input_tokens": 5}}},
+            {"type": "result", "data": {"version": 1, "stop": "end",
+                "usage": {"input_tokens": 5}, "subagent_usage": {"input_tokens": 3}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("\n".join(map(json.dumps, records)))
+            metrics = runner.parse_session_metrics(path)
+        self.assertEqual(metrics["input_tokens"], 20)
+        self.assertEqual(metrics["stop_reason"], "end_turn")
+
+    def test_script_counts_and_superseded_verification(self) -> None:
+        records = [{"type": "script_tool"}] * 3 + [
+            {"type": "message", "message": {"role": "assistant", "parts": [
+                {"content": {"type": "tool_call", "name": "script"}}]}},
+            {"type": "test_status", "status": {"runs": 1, "last_outcome": "failed", "excerpt": "old"}},
+            {"type": "test_status", "status": {"runs": 2, "last_outcome": "stale"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            path.write_text("\n".join(map(json.dumps, records)))
+            metrics = runner.parse_session_metrics(path)
+        self.assertEqual(metrics["tool_calls"], 1)
+        self.assertEqual(metrics["script_tool_calls"], 3)
+        self.assertEqual(metrics["test_last_status"], "stale")
+        self.assertIsNone(metrics["test_excerpt"])
+
     def test_session_metrics(self) -> None:
         records = [
             {
@@ -2682,6 +2726,37 @@ class OrchestrationTests(unittest.TestCase):
             calls.index(["docker", "kill", "container"]),
             calls.index(["docker", "start", "container"]),
         )
+
+    def test_cut_with_a_valid_patch_is_still_gradeable(self) -> None:
+        def handler(argv, kwargs):
+            joined = " ".join(argv)
+            if " chat " in f" {joined} ":
+                return runner.CommandResult(tuple(argv), 1,
+                    "[max_turns] turns 75 in 10 out 4 cache read 0 write 0\n",
+                    "keel: turn did not complete (max_turns)\n")
+            if argv[:2] == ["docker", "cp"] and ":/tmp/keel-swebench-data/." in argv[2]:
+                return copy_fake_session(argv, stop="end_turn")
+            if " --version" in joined:
+                return runner.CommandResult(tuple(argv), 0, "keel 1.2.3\n")
+            if " --no-color --no-ext-diff " in joined:
+                return runner.CommandResult(tuple(argv), 0, self.patch)
+            if " diff --cached --name-only " in joined:
+                return runner.CommandResult(tuple(argv), 0, "app.py\n")
+            return runner.CommandResult(tuple(argv), 0)
+
+        config = make_config(keel_binary=self.binary, output_dir=self.root / "runs", run_id="cut")
+        run_dir = self.root / "runs" / "cut"
+        run_dir.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"NEURALWATT_API_KEY": "test-key"}):
+            trace = runner.run_instance(config, make_instance(base_commit=self.base), run_dir,
+                                        runner.Docker(FakeRunner(handler)), "d" * 64, TEST_NETWORK)
+        self.assertEqual(trace["agent_exit_code"], 1)
+        self.assertEqual(trace["stop_reason"], "max_turns")
+        self.assertIsNone(trace["error"])
+        self.assertNotIn("environment-error", trace["failure_tags"])
+        self.assertEqual(runner.read_jsonl(run_dir / "predictions.jsonl")[0]["model_patch"], self.patch)
+        result = json.loads(next(run_dir.rglob("attempt-1.json")).read_text())
+        self.assertEqual(result["harness_stop"], "max_turns")
 
     def test_nonzero_agent_exit_sets_error_and_keeps_exit_code(self) -> None:
         def handler(argv, kwargs):

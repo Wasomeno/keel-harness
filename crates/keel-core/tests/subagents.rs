@@ -81,7 +81,10 @@ fn tool_names_in_request(body: &Value) -> Vec<String> {
 }
 
 fn result_child_id(text: &str) -> &str {
-    let id = text.lines().find_map(|line| line.strip_prefix("subagent_id: ")).unwrap();
+    let id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("subagent_id: "))
+        .unwrap();
     assert!(id.starts_with("sa-") && !id.contains('/'), "{id}");
     id
 }
@@ -126,7 +129,7 @@ fn init_git_repo(dir: &Path) {
 
 #[tokio::test]
 async fn capped_explore_hands_source_locations_back_to_parent() {
-    for mode in [ToolMode::Direct, ToolMode::CodeV1] {
+    for mode in [ToolMode::Direct, ToolMode::CodeV1, ToolMode::Hybrid] {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(
             workspace.path().join("routes.ts"),
@@ -135,7 +138,7 @@ async fn capped_explore_hands_source_locations_back_to_parent() {
         .unwrap();
         let child = match mode {
             ToolMode::Direct => tool_turn("child", "read", r#"{"path":"routes.ts"}"#),
-            ToolMode::CodeV1 => tool_turn(
+            ToolMode::CodeV1 | ToolMode::Hybrid => tool_turn(
                 "child",
                 "script",
                 r#"{"code":"tool('read', {path: 'missing.ts'}); tool('search', {pattern: 'createRoute', path: 'routes.ts'}); return 'done';","label":"Locating the creation route"}"#,
@@ -160,11 +163,14 @@ async fn capped_explore_hands_source_locations_back_to_parent() {
         .with_tool_mode(mode)
         .with_subagents(SubagentConfig::default());
         let mut child_id = None;
-        let outcome = harness.run("Find the route", |event| {
-            if let RunEvent::Subagent(SubagentEvent::Started { id, .. }) = event {
-                assert!(child_id.replace(id.clone()).is_none());
-            }
-        }).await.unwrap();
+        let outcome = harness
+            .run("Find the route", |event| {
+                if let RunEvent::Subagent(SubagentEvent::Started { id, .. }) = event {
+                    assert!(child_id.replace(id.clone()).is_none());
+                }
+            })
+            .await
+            .unwrap();
         let child_id = child_id.expect("the capped worker actually started");
         assert_eq!(outcome.stop, RunStop::EndTurn);
         let requests = provider.requests().await;
@@ -572,11 +578,14 @@ async fn resume_continues_prior_subagent_history_and_persists_session_logs() {
     // The parent learns the opaque id from the handoff, not from a counter.
     let followup = FauxProvider::start(vec![
         tool_turn(
-            "p2", "agent",
-            &serde_json::json!({"resume": child_id, "prompt": "What token did I give you?"}).to_string(),
+            "p2",
+            "agent",
+            &serde_json::json!({"resume": child_id, "prompt": "What token did I give you?"})
+                .to_string(),
         ),
         answer_turn("All good."),
-    ]).await;
+    ])
+    .await;
     harness.session_mut().route = route(followup.url().to_owned());
     let outcome = harness.run("resume", |_| {}).await.unwrap();
     assert_eq!(outcome.stop, RunStop::EndTurn);
@@ -611,26 +620,41 @@ async fn independent_native_style_roots_keep_distinct_child_logs_across_turns() 
     let workspace = tempfile::tempdir().unwrap();
     let logs = tempfile::tempdir().unwrap();
     // A well-formed legacy child log remains readable and unchanged.
-    let old = SessionLog::create(logs.path(), &SessionMeta::new("sa-001", "test", "old", "openai-chat")).unwrap();
-    old.append(&keel_llm_types::Message::user("legacy marker")).unwrap();
+    let old = SessionLog::create(
+        logs.path(),
+        &SessionMeta::new("sa-001", "test", "old", "openai-chat"),
+    )
+    .unwrap();
+    old.append(&keel_llm_types::Message::user("legacy marker"))
+        .unwrap();
     let legacy = std::fs::read(old.path()).unwrap();
     let root_path = workspace.path();
     let log_path = logs.path();
     let spawn = |marker: &'static str| async move {
         let provider = FauxProvider::start(vec![
-            tool_turn("same-local-call", "spawn_subagents", r#"{"tasks":[{"brief":"Read only"}]}"#),
+            tool_turn(
+                "same-local-call",
+                "spawn_subagents",
+                r#"{"tasks":[{"brief":"Read only"}]}"#,
+            ),
             answer_turn(marker),
             answer_turn("Parent done."),
-        ]).await;
+        ])
+        .await;
         let mut root = fresh_harness(provider.url(), root_path).with_subagents(
             SubagentConfig::new(SubagentCatalog::empty())
                 .with_fresh(true)
-                .with_log_dir(log_path.to_owned())
+                .with_log_dir(log_path.to_owned()),
         );
         let mut started = Vec::new();
-        let result = root.run("Delegate a lookup", |event| {
-            if let RunEvent::Subagent(SubagentEvent::Started { id, .. }) = event { started.push(id.clone()); }
-        }).await.unwrap();
+        let result = root
+            .run("Delegate a lookup", |event| {
+                if let RunEvent::Subagent(SubagentEvent::Started { id, .. }) = event {
+                    started.push(id.clone());
+                }
+            })
+            .await
+            .unwrap();
         assert_eq!(result.stop, RunStop::EndTurn);
         assert_eq!(started.len(), 1);
         (started.pop().unwrap(), marker)
@@ -649,7 +673,13 @@ async fn independent_native_style_roots_keep_distinct_child_logs_across_turns() 
         assert!(!replay.contains("legacy marker"), "{replay}");
     }
     assert_eq!(std::fs::read(old.path()).unwrap(), legacy);
-    assert_eq!(SessionLog::open_with_state(logs.path(), "sa-001").unwrap().2.len(), 1);
+    assert_eq!(
+        SessionLog::open_with_state(logs.path(), "sa-001")
+            .unwrap()
+            .2
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -707,7 +737,10 @@ async fn worktree_isolation_keeps_dirty_branch_and_cleans_empty_worktree() {
     assert!(!results[0].1, "{}", results[0].0);
     assert!(results[0].0.contains("worktree:"), "{}", results[0].0);
     assert!(
-        results[0].0.contains(&format!("branch: keel/subagent-{}", result_child_id(&results[0].0))),
+        results[0].0.contains(&format!(
+            "branch: keel/subagent-{}",
+            result_child_id(&results[0].0)
+        )),
         "{}",
         results[0].0
     );
@@ -732,10 +765,15 @@ async fn failed_worktree_inspection_is_reported_as_incomplete_without_losing_the
     init_git_repo(repo.path());
     let (child, release) = answer_turn("No edits needed.").with_gated_headers();
     let provider = FauxProvider::start(vec![
-        tool_turn("p", "agent", r#"{"agent":"worker","isolation":"worktree","prompt":"Check notes"}"#),
+        tool_turn(
+            "p",
+            "agent",
+            r#"{"agent":"worker","isolation":"worktree","prompt":"Check notes"}"#,
+        ),
         child,
         answer_turn("Parent done."),
-    ]).await;
+    ])
+    .await;
     let mut root = Harness::new(
         Session::new(route(provider.url().to_owned()), Client::new().unwrap()),
         Arc::new(builtin::registry()),
@@ -746,29 +784,52 @@ async fn failed_worktree_inspection_is_reported_as_incomplete_without_losing_the
 
     let mut release = Some(release);
     let mut artifact = None;
-    let result = root.run("Inspect the fixture", |event| match event {
-        RunEvent::Subagent(SubagentEvent::Started { worktree: Some(path), .. }) => {
-            // Simulate a user changing the checked-out branch while the worker
-            // is running; the runtime must not declare this checkout disposable.
-            let check = Command::new("git").current_dir(path)
-                .args(["-c", "core.hooksPath=/dev/null", "checkout", "--detach", "HEAD"])
-                .output().unwrap();
-            assert!(check.status.success());
-            release.take().unwrap().send(()).unwrap();
-        }
-        RunEvent::Subagent(SubagentEvent::Finished { stop, worktree, worktree_branch, .. }) => {
-            assert_eq!(*stop, RunStop::Failed);
-            artifact = Some((worktree.clone().unwrap(), worktree_branch.clone().unwrap()));
-        }
-        _ => {}
-    }).await.unwrap();
+    let result = root
+        .run("Inspect the fixture", |event| match event {
+            RunEvent::Subagent(SubagentEvent::Started {
+                worktree: Some(path),
+                ..
+            }) => {
+                // Simulate a user changing the checked-out branch while the worker
+                // is running; the runtime must not declare this checkout disposable.
+                let check = Command::new("git")
+                    .current_dir(path)
+                    .args([
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "checkout",
+                        "--detach",
+                        "HEAD",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(check.status.success());
+                release.take().unwrap().send(()).unwrap();
+            }
+            RunEvent::Subagent(SubagentEvent::Finished {
+                stop,
+                worktree,
+                worktree_branch,
+                ..
+            }) => {
+                assert_eq!(*stop, RunStop::Failed);
+                artifact = Some((worktree.clone().unwrap(), worktree_branch.clone().unwrap()));
+            }
+            _ => {}
+        })
+        .await
+        .unwrap();
     assert_eq!(result.stop, RunStop::EndTurn);
     let (path, branch) = artifact.expect("local artifact receipt");
     assert!(path.is_dir());
     assert!(branch.starts_with("keel/subagent-"));
     let results = tool_results(&root);
     assert!(results[0].1);
-    assert!(results[0].0.contains("Worktree cleanup could not be verified"));
+    assert!(
+        results[0]
+            .0
+            .contains("Worktree cleanup could not be verified")
+    );
     assert!(!results[0].0.contains(path.to_string_lossy().as_ref()));
 }
 
@@ -1053,14 +1114,24 @@ async fn fresh_subagents_run_in_parallel_with_a_fresh_context() {
     let results = tool_results(&harness);
     assert_eq!(results.len(), 1);
     assert!(!results[0].1);
-    assert!(results[0].0.starts_with("2 subagents finished (2 ok, 0 failed)."));
+    assert!(
+        results[0]
+            .0
+            .starts_with("2 subagents finished (2 ok, 0 failed).")
+    );
     assert!(results[0].0.contains("first result") && results[0].0.contains("second result"));
 
     let requests = provider.requests().await;
     let parent_tools = tool_names_in_request(&requests[0].json());
-    assert!(parent_tools.contains(&"spawn_subagents".to_owned()), "{parent_tools:?}");
+    assert!(
+        parent_tools.contains(&"spawn_subagents".to_owned()),
+        "{parent_tools:?}"
+    );
     // An empty catalog with fresh subagents on: no persona `agent` tool.
-    assert!(!parent_tools.contains(&"agent".to_owned()), "{parent_tools:?}");
+    assert!(
+        !parent_tools.contains(&"agent".to_owned()),
+        "{parent_tools:?}"
+    );
     // No streamed `label` argument: the UI would draw it as a stray tool row
     // next to the subagent rows.
     let spawn_tool = requests[0].json()["tools"]
@@ -1145,11 +1216,20 @@ async fn one_fresh_subagent_can_be_stopped_alone() {
         false
     });
     let outcome = harness.run("fan out", |_| {}).await.unwrap();
-    assert!(stopped.await.unwrap(), "both subagents should have been running");
+    assert!(
+        stopped.await.unwrap(),
+        "both subagents should have been running"
+    );
     assert_eq!(outcome.stop, RunStop::EndTurn);
     assert_eq!(outcome.text(), "done");
     let results = tool_results(&harness);
-    assert!(results[0].0.starts_with("2 subagents finished (1 ok, 1 failed)."), "{}", results[0].0);
+    assert!(
+        results[0]
+            .0
+            .starts_with("2 subagents finished (1 ok, 1 failed)."),
+        "{}",
+        results[0].0
+    );
     assert!(results[0].0.contains("sibling result"));
     assert!(stopper.running().is_empty());
     assert!(!stopper.stop("sa-missing"));

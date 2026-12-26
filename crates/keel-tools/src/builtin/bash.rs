@@ -58,7 +58,7 @@ impl Tool for BashTool {
             "Use when: you need to run tests, builds, formatters, version control, or another command no structured tool covers. \
              The working directory persists between calls and across `--resume` on Unix, so a `cd` in one call is still in effect in the next; do not re-issue it. Windows starts every call in the workspace root.\n\
              Prefer: `read`, `write`, `edit`, `apply_patch`, `glob`, and `search` for file work; their paths always resolve from the workspace root, not from this shell's current directory. Avoid `find`, `ls`, `stat`, `du`, and `tree` when `glob` can list files.\n\
-             Returns: `exit: N` followed by stdout and stderr; large output is truncated in the middle by the harness limit. A remembered directory that no longer exists falls back to the workspace root and adds one `note:` line.\n\
+             Returns: `exit: N` followed by stdout and stderr; do not append `; echo $?` since the exit code is already reported on the first line. Large output is truncated in the middle by the harness limit. A remembered directory that no longer exists falls back to the workspace root and adds one `note:` line.\n\
              On failure: a non-zero exit is an error result with the code and output plus a retry hint; a timeout names the command and limit; cancellation says the run was cancelled.",
             json!({
                 "type": "object",
@@ -347,7 +347,7 @@ impl BashTool {
 
         let output = tokio::select! {
             _ = context.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = tokio::time::timeout(timeout, crate::process::wait_with_output(child)) => {
+            result = tokio::time::timeout(timeout, crate::process::wait_with_output(child, context.limits.max_output_bytes)) => {
                 match result {
                     Ok(Ok(output)) => {
                         pg_guard.disarm();

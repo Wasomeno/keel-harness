@@ -54,6 +54,8 @@ pub enum ToolMode {
     #[default]
     Direct,
     CodeV1,
+    /// Experimental mode with direct edit actions and scripted inspection.
+    Hybrid,
 }
 
 /// Auxiliary audit record for a tool call executed inside `script`. Raw child
@@ -100,10 +102,10 @@ fn builtin_signature(name: &str) -> Option<&'static str> {
             "edit({ path, old_string, new_string, replace_all? }) — `old_string` must match verbatim (auto-strips uniform `N→` read gutter); errors on multiple matches unless `replace_all: true`",
         ),
         "apply_patch" => Some(
-            "apply_patch({ patch }) — unified diff (`---`/`+++`/`@@ -L,C +L,C @@`, not `*** Begin Patch` and not bare `@@`); use `--- /dev/null` to create; no deletes, renames, or fuzzy match; prefer `edit` for a 1-place edit",
+            "apply_patch({ patch }) — unified diff (`---`/`+++`/`@@ -L,C +L,C @@` or unique context-anchored bare `@@`; do not wrap in `*** Begin Patch` — a trailing `*** End Patch` is ignored); use `--- /dev/null` to create; no deletes, renames, or fuzzy match; prefer `edit` for a 1-place edit",
         ),
         "bash" => Some(
-            "bash({ command, workdir?, timeout_ms? }) — returns `exit: N\\n...` (strip leading `exit:` line if parsing stdout); Unix `cwd` persists across calls; `workdir` is workspace-relative",
+            "bash({ command, workdir?, timeout_ms? }) — returns `exit: N\\n...` (strip leading `exit:` line if parsing stdout; do not append `; echo $?`); Unix `cwd` persists across calls; `workdir` is workspace-relative",
         ),
         "jobs" => Some(
             "jobs({ action: \"start\"|\"poll\"|\"wait\"|\"kill\"|\"list\", command?, workdir?, timeout_ms?, job?, offset?, view?, max_bytes? }) — Unix background jobs",

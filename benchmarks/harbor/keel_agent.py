@@ -332,9 +332,9 @@ class KeelAgent(BaseInstalledAgent):
             self._tool_mode: str | None = None
         else:
             normalized_mode = str(tool_mode).strip().lower()
-            if normalized_mode not in ("code", "direct"):
+            if normalized_mode not in ("code", "direct", "hybrid"):
                 raise ValueError(
-                    f"tool_mode must be 'code' or 'direct', got {tool_mode!r}"
+                    f"tool_mode must be 'code', 'direct' or 'hybrid', got {tool_mode!r}"
                 )
             self._tool_mode = normalized_mode
 
@@ -930,6 +930,9 @@ class KeelAgent(BaseInstalledAgent):
         env = {
             "KEEL_DATA_DIR": self._data_dir,
             "KEEL_MCP": "0",
+            # Terminal tasks can be solved by changing services or runtime state.
+            "KEEL_STALL_PREMATURE_FINISH": "0",
+            "KEEL_STALL_RESERVE_TURNS": "0",
             "NO_COLOR": "1",
         }
         provider = target.partition("/")[0]
@@ -1322,6 +1325,7 @@ class KeelAgent(BaseInstalledAgent):
         meta: dict[str, Any] = {}
         messages: list[dict[str, Any]] = []
         script_tool_calls = 0
+        results = []
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -1340,6 +1344,10 @@ class KeelAgent(BaseInstalledAgent):
                 meta = record
             elif kind == "message" and isinstance(record.get("message"), dict):
                 messages.append(record["message"])
+            elif kind == "result":
+                data = record.get("data")
+                if isinstance(data, dict) and data.get("version") == 1:
+                    results.append(data)
             elif kind == "script_tool":
                 script_tool_calls += 1
 
@@ -1383,6 +1391,19 @@ class KeelAgent(BaseInstalledAgent):
 
         totals["compaction_input"] = 0
         totals["compaction_output"] = 0
+        for result in results:
+            for key in ("compaction_usage", "subagent_usage"):
+                usage = result.get(key)
+                if not isinstance(usage, dict):
+                    continue
+                for field in ("input", "output", "cache_read", "cache_write", "reasoning"):
+                    count = usage.get(f"{field}_tokens")
+                    if isinstance(count, int) and count >= 0:
+                        totals[field] += count
+                        if key == "compaction_usage" and field in ("input", "output"):
+                            totals[f"compaction_{field}"] += count
+            if isinstance(result.get("stop"), str):
+                last_stop = "end_turn" if result["stop"] == "end" else result["stop"]
         return {
             "session_id": meta.get("id"),
             "provider": meta.get("provider"),

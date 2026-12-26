@@ -46,6 +46,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Exercise CLI verification, approval and cancellation
+        if: runner.os != 'Windows'
+        run: python3 -B docs/notes/keel_ux_probe.py target/debug/keel
 
   benchmarks:
     runs-on: ubuntu-latest

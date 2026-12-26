@@ -168,7 +168,7 @@ async fn search(arguments: Value, context: &ToolContext) -> Result<String, ToolE
 
     let output = tokio::select! {
         _ = context.cancel.cancelled() => return Err(ToolError::Cancelled),
-        result = tokio::time::timeout(context.limits.timeout, crate::process::wait_with_output(child)) => {
+        result = tokio::time::timeout(context.limits.timeout, crate::process::wait_with_output(child, 8 * 1024 * 1024)) => {
             match result {
                 Ok(Ok(output)) => output,
                 Ok(Err(error)) => {
@@ -205,7 +205,10 @@ async fn search(arguments: Value, context: &ToolContext) -> Result<String, ToolE
         _ => {}
     }
 
-    let max = arguments.max_results.unwrap_or(DEFAULT_MAX_RESULTS).clamp(1, 2000);
+    let max = arguments
+        .max_results
+        .unwrap_or(DEFAULT_MAX_RESULTS)
+        .clamp(1, 2000);
     let wants_context = before > 0 || after > 0;
     let mut rendered = Vec::new();
     let mut rendered_matches = 0usize;
@@ -269,7 +272,11 @@ async fn search(arguments: Value, context: &ToolContext) -> Result<String, ToolE
         last_rendered = Some((path, line_number));
     }
 
-    if rendered_matches == 0 {
+    // The bounded pipe collector can cut a large JSON record in half.
+    if output.stdout.len() > 8 * 1024 * 1024 {
+        rendered
+            .push("[Partial search output. Narrow path or pattern to see all matches.]".to_owned());
+    } else if rendered_matches == 0 {
         return Ok(no_matches(&arguments.pattern));
     }
     if arguments.max_results.is_none() && rendered_matches == max {
