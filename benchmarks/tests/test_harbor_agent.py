@@ -870,6 +870,8 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
             {
                 "KEEL_DATA_DIR": "/tmp/keel-data",
                 "KEEL_MCP": "0",
+                "KEEL_STALL_PREMATURE_FINISH": "0",
+                "KEEL_STALL_RESERVE_TURNS": "0",
                 "NO_COLOR": "1",
                 "NEURALWATT_API_KEY": "sk-test",
                 "KEEL_NEURALWATT_BASE_URL": "https://api.neuralwatt.com/v1",
@@ -1144,6 +1146,21 @@ class HarborAdapterTests(unittest.IsolatedAsyncioTestCase):
         agent._run_finished_at = "2026-11-21T00:00:01.234Z"
         agent._run_output = "[end] turns 2 in 250 out 30 cache read 5 write 0\n"
         return agent
+
+    def test_session_result_aggregates_side_usage_separately(self) -> None:
+        path = self.logs / "results.jsonl"
+        records = [
+            {"type": "meta", "model": "local"},
+            {"type": "message", "message": {"role": "assistant", "usage": {"input_tokens": 9}}},
+            {"type": "result", "data": {"version": 1, "stop": "max_turns",
+                "usage": {"input_tokens": 9}, "subagent_usage": {"input_tokens": 3},
+                "compaction_usage": {"input_tokens": 5}}},
+        ]
+        path.write_text("\n".join(map(json.dumps, records)))
+        metrics = keel_agent.KeelAgent._parse_session(path)
+        self.assertEqual(metrics["tokens"]["input"], 17)
+        self.assertEqual(metrics["tokens"]["compaction_input"], 5)
+        self.assertEqual(metrics["stop_reason"], "max_turns")
 
     def test_metadata_extracts_session_and_sets_context(self) -> None:
         session = self._write_session()

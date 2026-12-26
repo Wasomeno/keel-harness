@@ -83,34 +83,39 @@ OPENAI_API_KEY=... cargo run --bin keel -- chat openai/gpt-4.1 \
 ```
 
 `keel chat` streams to stdout and drives the tool loop. Tools run inside the
-workspace (default: the current directory), and every call asks for permission
-unless `--yes` is passed. `--max-turns` caps the loop (default 24).
-`--require-changes` is an opt-in guard for one-shot `--prompt` runs: after the
-turn, keel runs `git status --short` in the workspace. If it prints nothing, the
-command exits with code 3 and the message
-`--require-changes: no changes in the workspace; retry once with a prompt that
-asks for the required edit`, so a benchmark adapter can tell an empty run apart
-from a provider or environment error. Untracked files count; gitignored files do
-not. Using the flag without `--prompt`, or in a non-git workspace, is an error,
-not an empty run.
+workspace (defaulting to the current directory). Calls ask for permission
+unless you pass `--yes`. Approval requires a terminal. Shell previews show
+every line and the starting directory. Use `session` at a read prompt to allow
+that exact read for this session. Inspect grants with `/grants` and clear them
+with `/revoke`. `--max-turns` caps the loop (default 24).
 
-`--test-loop` is an opt-in benchmark mode for one-shot runs. It recognises
-`bash` commands that invoke a test runner (pytest, unittest,
-cargo test, make test, npm test, tox and similar), records the latest failing
-test names and a short excerpt in the session log, and keeps that status across
-compaction. At the first `EndTurn` it injects one message that asks what
-changed, what ran and what is still unverified; if no visible test ran, the
-message asks for the narrowest test, and if the last one failed it asks for a
-fix or an explanation. The message is sent once per run, so it cannot loop, and
-it is off unless the flag is passed. `keel chat` prints one `[tests]` line for
-the recorded status and one `[verify]` line when the message is injected.
+Use `/paste` followed by `/send` for multiline input. Terminals supporting
+bracketed paste group pasted lines automatically. `/status` shows the session,
+checks and uncertain operations. `/diff` shows a tracked Git diffstat against
+HEAD. `/retry` continues an incomplete turn. The first Ctrl-C requests
+cancellation and cleanup. A second interrupt forces exit. Uncertain effects
+block identical operations across resume. Use `/resolve ID` only after
+independently checking the outcome.
+
+`--require-changes` compares Git status and dirty file contents before and after
+a one-shot `--prompt` run. Unchanged preexisting files do not count. New
+untracked files count except ignored files and common cache directories.
+An unchanged workspace returns exit 3. Git errors and dirty contents over the
+256 MiB scan cap are reported separately.
+
+`--test-loop` tracks recognized test commands per task, preserving failure
+evidence across compaction and resume. The harness treats compound shell
+outcomes as unknown. A later edit or new task makes earlier evidence stale.
+A narrow success cannot clear a different failing command. Without fresh
+passing evidence, the first finish triggers at most one follow-up if time
+remains. In this mode only the final answer goes to stdout after verification.
 
 `--budget-discipline` is the opt-in benchmark budget mode. It counts per-run and
 per-phase progress (mutations, workspace changes, visible test runs, test
 improvements and new tool results), stops three documented stall shapes, and
 injects one soft-budget message when the turn reserve is nearly gone and no file
 has changed. The stall thresholds are 8 consecutive no-progress turns, 3
-identical tool calls and 3 visible test runs without the failing set shrinking;
+identical tool calls and 3 comparable named test failures without improvement;
 the reserve is 5 turns. Each is overridable with `KEEL_STALL_*`, and `0`
 disables a rule. A stall stops with `stalled_no_progress`,
 `stalled_repeated_call` or `stalled_test_failures_unshrunk` and a one-line
@@ -138,6 +143,10 @@ mode mid-session. A fresh session gets the plan instructions appended to its
 system prompt and keeps the exact text so that turning the mode off removes it;
 a resumed session gets one `[plan mode]` notice instead. `--plan` cannot be
 combined with `--require-changes`.
+
+Experimental `--tool-mode hybrid` keeps `write`, `edit` and `apply_patch`
+direct while retaining scripted inspection. It is available for controlled
+comparisons in both benchmark adapters. No performance gain is assumed.
 
 Code mode (`--tool-mode code` / `KEEL_TOOL_MODE=code`) is the default tool
 interface for new `keel chat` sessions; pass `--tool-mode direct` (or set

@@ -31,7 +31,7 @@ impl Tool for ApplyPatchTool {
             "Use when: changing several places in one file, or several files, from one read of the code. It applies all hunks in one call instead of one `edit` round trip per place.\n\
              Prefer: `edit` for one exact replacement and `write` to create or rewrite a whole file. Read the file first: hunk positions and context lines must match its current contents.\n\
              Returns: one summary with the files changed, hunks applied, and lines added and removed; each file is replaced atomically. Every hunk is checked in memory before any file is written, so a mismatch leaves all target files untouched.\n\
-             Accepted format (unified diff, not full `git apply`): one or more file sections, each `--- old` then `+++ new` then one or more `@@ -old_start,old_count +new_start,new_count @@` hunks. Each hunk body line starts with a space (context), `-` (remove) or `+` (add); the optional `\\ No newline at end of file` marker is accepted. `a/` and `b/` prefixes, a tab-separated timestamp, and `diff --git`/`index` metadata lines are ignored. Context and removed lines match strictly on content and leading whitespace, but trailing spaces and tabs may differ. Create a file with `--- /dev/null`; deleting or renaming a file is not supported. Binary patches, mode changes, copies and fuzzy matching are not supported.\n\
+             Accepted format (unified diff, not full `git apply`): one or more file sections, each `--- old` then `+++ new` then one or more `@@ -old_start,old_count +new_start,new_count @@` hunks (bare `@@` is also accepted when its context and removed lines match one unique place in the file). Each hunk body line starts with a space (context), `-` (remove) or `+` (add); the optional `\\ No newline at end of file` marker is accepted. Do not wrap in `*** Begin Patch` / `*** End Patch` (a trailing `*** End Patch` is ignored). `a/` and `b/` prefixes, a tab-separated timestamp, and `diff --git`/`index` metadata lines are ignored. Context and removed lines match strictly on content and leading whitespace, but trailing spaces and tabs may differ. Create a file with `--- /dev/null`; deleting or renaming a file is not supported. Binary patches, mode changes, copies and fuzzy matching are not supported.\n\
              On failure: a parse error names the patch line; a mismatch names the file, hunk number, expected line and closest actual line; an escaping path names the workspace root and nothing is written.",
             json!({
                 "type": "object",
@@ -90,7 +90,9 @@ struct FilePatch {
 
 #[derive(Debug)]
 struct Hunk {
-    old_start: usize,
+    /// `None` for bare `@@` (or `@@ <hint>`) hunks anchored solely by unique
+    /// exact context/removed lines.
+    old_start: Option<usize>,
     old_len: usize,
     new_len: usize,
     lines: Vec<HunkLine>,
@@ -148,11 +150,17 @@ fn parse_patch(text: &str) -> Result<Patch, ToolError> {
         index += 1;
 
         let mut hunks = Vec::new();
+        let mut saw_end_patch = false;
         while index < lines.len() {
             let line = lines[index];
             if line.trim().is_empty() || is_ignored_metadata(line) {
                 index += 1;
                 continue;
+            }
+            if is_trailing_end_patch(&lines, index) {
+                saw_end_patch = true;
+                index = lines.len();
+                break;
             }
             if line.starts_with("--- ") {
                 break;
@@ -193,6 +201,9 @@ fn parse_patch(text: &str) -> Result<Patch, ToolError> {
             new_path,
             hunks,
         });
+        if saw_end_patch {
+            break;
+        }
     }
     if files.is_empty() {
         return Err(ToolError::InvalidArguments(
@@ -216,11 +227,22 @@ fn is_file_header(lines: &[&str], index: usize) -> bool {
     lines.get(next).is_some_and(|line| line.starts_with("+++ "))
 }
 
+fn is_trailing_end_patch(lines: &[&str], index: usize) -> bool {
+    lines
+        .get(index)
+        .is_some_and(|line| line.trim() == "*** End Patch")
+        && lines[index + 1..].iter().all(|line| line.trim().is_empty())
+}
+
 fn is_hunk_boundary(lines: &[&str], index: usize) -> bool {
     let Some(line) = lines.get(index) else {
         return true;
     };
-    if line.starts_with("@@") || is_file_header(lines, index) || is_ignored_metadata(line) {
+    if line.starts_with("@@")
+        || is_file_header(lines, index)
+        || is_ignored_metadata(line)
+        || is_trailing_end_patch(lines, index)
+    {
         return true;
     }
     if line.is_empty() {
@@ -231,23 +253,23 @@ fn is_hunk_boundary(lines: &[&str], index: usize) -> bool {
         return ahead >= lines.len()
             || lines[ahead].starts_with("@@")
             || is_file_header(lines, ahead)
-            || is_ignored_metadata(lines[ahead]);
+            || is_ignored_metadata(lines[ahead])
+            || is_trailing_end_patch(lines, ahead);
     }
     false
 }
 
 fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), ToolError> {
     let header_line = start + 1;
-    let (old_start, _declared_old_len, _new_start, _declared_new_len) =
-        parse_hunk_header(lines[start]).ok_or_else(|| {
-            parse_error(
-                header_line,
-                format!(
-                    "invalid hunk header `{}`; expected `@@ -old_start,old_count +new_start,new_count @@`",
-                    preview(lines[start])
-                ),
-            )
-        })?;
+    let old_start = parse_hunk_header(lines[start]).ok_or_else(|| {
+        parse_error(
+            header_line,
+            format!(
+                "invalid hunk header `{}`; expected `@@ -old_start,old_count +new_start,new_count @@` or bare `@@`",
+                preview(lines[start])
+            ),
+        )
+    })?;
 
     let mut index = start + 1;
     let mut old_seen = 0usize;
@@ -346,7 +368,7 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), ToolError> 
     if body.is_empty() {
         return Err(parse_error(header_line, "hunk has no body lines"));
     }
-    if old_seen > 0 && old_start == 0 {
+    if old_seen > 0 && old_start == Some(0) {
         return Err(parse_error(
             header_line,
             "a hunk cannot match old lines starting at line 0; a pure insertion uses `-0,0`",
@@ -399,14 +421,22 @@ fn handle_no_newline_marker(
     Ok(())
 }
 
-fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+fn parse_hunk_header(line: &str) -> Option<Option<usize>> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.len() < 4 || tokens[0] != "@@" || tokens[3] != "@@" {
+    if tokens.first().copied() != Some("@@") {
         return None;
     }
-    let (old_start, old_len) = parse_range(tokens[1], '-')?;
-    let (new_start, new_len) = parse_range(tokens[2], '+')?;
-    Some((old_start, old_len, new_start, new_len))
+    if tokens.len() >= 4 && tokens[3] == "@@" {
+        let (old_start, _old_len) = parse_range(tokens[1], '-')?;
+        let (_new_start, _new_len) = parse_range(tokens[2], '+')?;
+        return Some(Some(old_start));
+    }
+    // Accept bare `@@` or `@@ <section hint>` (Codex/model dialect), while
+    // keeping malformed `-start/+start` range headers rejected.
+    if tokens.len() == 1 || (!tokens[1].starts_with('-') && !tokens[1].starts_with('+')) {
+        return Some(None);
+    }
+    None
 }
 
 fn parse_range(token: &str, sign: char) -> Option<(usize, usize)> {
@@ -830,41 +860,62 @@ fn apply_hunks(
     for (hunk_index, hunk) in file.hunks.iter().enumerate() {
         let number = hunk_index + 1;
         let gutter_hint = hunk_has_read_gutter(hunk);
-        let index = hunk_old_index(hunk);
-        if index < previous_end {
-            return Err(ToolError::Message(format!(
-                "patch failed for `{path}`, hunk {number}: it starts at old line {} but the previous hunk ends at old line {}; keep hunks in ascending, non-overlapping order",
-                index + 1,
-                previous_end
-            )));
-        }
-        previous_end = index + hunk.old_len;
-
-        let signed_target = index as isize + delta;
-        if signed_target < 0 {
-            return Err(ToolError::Message(format!(
-                "patch failed for `{path}`, hunk {number}: the hunk resolves before the start of the file"
-            )));
-        }
-        let target = signed_target as usize;
-        let resolved = if target >= prev_new_end
-            && target + hunk.old_len <= lines.len()
-            && hunk_matches_at(hunk, &lines[target..target + hunk.old_len])
-        {
-            target
-        } else if let Some(relocated) = relocate_hunk(hunk, &lines, target, prev_new_end) {
-            relocated
-        } else {
-            return Err(first_hunk_mismatch(
-                path,
-                number,
-                index,
-                target,
-                hunk,
-                &lines,
-                gutter_hint,
-            ));
+        let (resolved, old_base) = match hunk.old_start {
+            Some(old_start) => {
+                let index = hunk_old_index(old_start, hunk.old_len);
+                if index < previous_end {
+                    return Err(ToolError::Message(format!(
+                        "patch failed for `{path}`, hunk {number}: it starts at old line {} but the previous hunk ends at old line {}; keep hunks in ascending, non-overlapping order",
+                        index + 1,
+                        previous_end
+                    )));
+                }
+                let signed_target = index as isize + delta;
+                if signed_target < 0 {
+                    return Err(ToolError::Message(format!(
+                        "patch failed for `{path}`, hunk {number}: the hunk resolves before the start of the file"
+                    )));
+                }
+                let target = signed_target as usize;
+                let resolved = if target >= prev_new_end
+                    && target + hunk.old_len <= lines.len()
+                    && hunk_matches_at(hunk, &lines[target..target + hunk.old_len])
+                {
+                    target
+                } else if let Some(relocated) = relocate_hunk(hunk, &lines, target, prev_new_end) {
+                    relocated
+                } else {
+                    return Err(first_hunk_mismatch(
+                        path,
+                        number,
+                        index,
+                        target,
+                        hunk,
+                        &lines,
+                        gutter_hint,
+                    ));
+                };
+                delta += (resolved as isize - target as isize)
+                    + (hunk.new_len as isize - hunk.old_len as isize);
+                (resolved, index)
+            }
+            None if new_file => {
+                if hunk.old_len > 0 {
+                    return Err(ToolError::Message(format!(
+                        "patch failed for `{path}`, hunk {number}: a new-file hunk must contain only `+` lines"
+                    )));
+                }
+                delta += hunk.new_len as isize;
+                (prev_new_end, previous_end)
+            }
+            None => {
+                let resolved = locate_bare_hunk(path, number, hunk, &lines, prev_new_end, gutter_hint)?;
+                let old_base = (resolved as isize - delta).max(0) as usize;
+                delta += hunk.new_len as isize - hunk.old_len as isize;
+                (resolved, old_base)
+            }
         };
+        previous_end = old_base + hunk.old_len;
 
         for line in &hunk.lines {
             match line {
@@ -876,8 +927,6 @@ fn apply_hunks(
         let replacement = build_replacement(hunk, &lines[resolved..resolved + hunk.old_len]);
         lines.splice(resolved..resolved + hunk.old_len, replacement);
         prev_new_end = resolved + hunk.new_len;
-        delta +=
-            (resolved as isize - target as isize) + (hunk.new_len as isize - hunk.old_len as isize);
         if hunk.new_no_newline {
             ends_with_newline = false;
         } else if hunk.old_no_newline {
@@ -1008,11 +1057,119 @@ fn first_hunk_mismatch(
     context_failure(path, number, index + 1, "", None, lines, gutter_hint)
 }
 
-fn hunk_old_index(hunk: &Hunk) -> usize {
-    if hunk.old_len == 0 {
-        hunk.old_start
+fn locate_bare_hunk(
+    path: &str,
+    number: usize,
+    hunk: &Hunk,
+    lines: &[String],
+    min_pos: usize,
+    gutter_hint: bool,
+) -> Result<usize, ToolError> {
+    let has_nonempty_anchor = hunk.lines.iter().any(|line| match line {
+        HunkLine::Context(text) | HunkLine::Remove(text) => !text.trim().is_empty(),
+        HunkLine::Add(_) => false,
+    });
+    if hunk.old_len == 0 || !has_nonempty_anchor {
+        return Err(ToolError::Message(format!(
+            "patch failed for `{path}`, hunk {number}: bare `@@` hunk has no non-empty context or removed lines to locate it; add context lines or use `@@ -old_start,old_count +new_start,new_count @@`"
+        )));
+    }
+    if lines.len() < hunk.old_len || min_pos + hunk.old_len > lines.len() {
+        return Err(bare_hunk_failure(
+            path,
+            number,
+            hunk,
+            lines,
+            Some(min_pos),
+            gutter_hint,
+        ));
+    }
+    let max_pos = lines.len() - hunk.old_len;
+    let mut matches = Vec::new();
+    for pos in min_pos..=max_pos {
+        if hunk_matches_at(hunk, &lines[pos..pos + hunk.old_len]) {
+            matches.push(pos);
+        }
+    }
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(bare_hunk_failure(
+            path,
+            number,
+            hunk,
+            lines,
+            None,
+            gutter_hint,
+        )),
+        many => {
+            let sample = many
+                .iter()
+                .take(4)
+                .map(|pos| (pos + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ToolError::Message(format!(
+                "patch failed for `{path}`, hunk {number}: bare `@@` hunk matched {} locations (lines {sample}); add more context lines or use `@@ -old_start,old_count +new_start,new_count @@`",
+                many.len()
+            )))
+        }
+    }
+}
+
+fn bare_hunk_failure(
+    path: &str,
+    hunk_number: usize,
+    hunk: &Hunk,
+    lines: &[String],
+    short_from: Option<usize>,
+    gutter_hint: bool,
+) -> ToolError {
+    let expected = hunk
+        .lines
+        .iter()
+        .find_map(|line| match line {
+            HunkLine::Context(text) | HunkLine::Remove(text) => Some(text.as_str()),
+            HunkLine::Add(_) => None,
+        })
+        .unwrap_or("");
+    let mut message = match short_from {
+        Some(min_pos) => {
+            let remaining = lines.len().saturating_sub(min_pos);
+            format!(
+                "patch failed for `{path}`, hunk {hunk_number}: bare `@@` hunk has {} old lines, but `{path}` has only {remaining} line(s) remaining from line {}",
+                hunk.old_len,
+                min_pos + 1
+            )
+        }
+        None => format!(
+            "patch failed for `{path}`, hunk {hunk_number}: no exact match found for bare `@@` hunk (first old line `{}`)",
+            preview(expected)
+        ),
+    };
+    if let Some((line, text)) = closest_line(lines, expected, short_from.map_or(1, |p| p + 1)) {
+        message.push_str(&format!(
+            "; closest actual line {line}: `{}`",
+            preview(text)
+        ));
+    }
+    if gutter_hint {
+        message.push_str(
+            "; the hunk's context and removed lines carry read line-number prefixes; remove the \
+             number and `→` from every context and removed line and retry",
+        );
+    }
+    message.push_str(
+        ". Read the file again and regenerate the patch against its current contents, or add \
+         `@@ -old_start,old_count +new_start,new_count @@`.",
+    );
+    ToolError::Message(message)
+}
+
+fn hunk_old_index(old_start: usize, old_len: usize) -> usize {
+    if old_len == 0 {
+        old_start
     } else {
-        hunk.old_start - 1
+        old_start - 1
     }
 }
 
@@ -1463,16 +1620,83 @@ mod tests {
     }
 
     #[test]
-    fn django_10914_codex_terminator_is_explained() {
-        let error = error_of(DJANGO_CODEX);
-        assert!(
-            error.contains("`*** End Patch` is a Codex-style marker"),
-            "{error}"
+    fn django_10914_codex_terminator_is_ignored_at_eof() {
+        let patch = parse_patch(DJANGO_CODEX).unwrap();
+        assert_eq!(patch.files.len(), 1);
+        assert_eq!(patch.files[0].hunks.len(), 1);
+        assert_eq!(
+            (
+                patch.files[0].hunks[0].old_len,
+                patch.files[0].hunks[0].new_len
+            ),
+            (17, 12)
         );
+    }
+
+    #[test]
+    fn codex_begin_patch_and_mid_patch_end_patch_are_explained() {
+        let begin = "*** Begin Patch\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let err = error_of(begin);
+        assert!(err.contains("expected a `---` file header"), "{err}");
+
+        let mid = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n*** End Patch\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+c\n";
+        let err = error_of(mid);
         assert!(
-            error.contains("End the patch after its last hunk, or use `edit` instead"),
-            "{error}"
+            err.contains("`*** End Patch` is a Codex-style marker"),
+            "{err}"
         );
+    }
+
+    #[test]
+    fn bare_hunk_headers_apply_when_unique_and_reject_ambiguity_or_missing_anchor() {
+        let patch = "--- keeltoy/text.py\n+++ keeltoy/text.py\n@@\n+import re\n+\n+\n def normalize_space(text):\n     return \" \".join(text.split())\n@@\n def slugify(text):\n-    raise NotImplementedError(\"slugify is not implemented\")\n+    return re.sub(r\"[^a-z0-9]+\", \"-\", text.strip().lower()).strip(\"-\")\n*** End Patch\n";
+        let parsed = parse_patch(patch).unwrap();
+        let file = &parsed.files[0];
+        let content = "def normalize_space(text):\n    return \" \".join(text.split())\n\n\ndef slugify(text):\n    raise NotImplementedError(\"slugify is not implemented\")\n";
+        let (after, added, removed) = apply_hunks(&file.new_path, content, file, false).unwrap();
+        assert_eq!((added, removed), (4, 1));
+        assert!(after.starts_with("import re\n\n\ndef normalize_space"), "{after}");
+        assert!(after.contains("re.sub"), "{after}");
+
+        let ambiguous = "--- a/a.txt\n+++ b/a.txt\n@@\n same\n-old\n+NEW\n";
+        let parsed = parse_patch(ambiguous).unwrap();
+        let err = apply_hunks(&parsed.files[0].new_path, "same\nold\n---\nsame\nold\n", &parsed.files[0], false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matched 2 locations"), "{err}");
+
+        let no_anchor = "--- a/a.txt\n+++ b/a.txt\n@@\n+only_added\n";
+        let parsed = parse_patch(no_anchor).unwrap();
+        let err = apply_hunks(&parsed.files[0].new_path, "existing\n", &parsed.files[0], false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no non-empty context or removed lines"), "{err}");
+
+        let bad_range = "--- a/a.txt\n+++ b/a.txt\n@@ -abc +1 @@\n-a\n+b\n";
+        let err = error_of(bad_range);
+        assert!(err.contains("invalid hunk header"), "{err}");
+
+        let no_match = "--- a/a.txt\n+++ b/a.txt\n@@\n seen = set()\n-wrong\n+fixed\n";
+        let parsed = parse_patch(no_match).unwrap();
+        let err = apply_hunks(
+            &parsed.files[0].new_path,
+            "def f():\n    seen = set()\n    cur = 1\n",
+            &parsed.files[0],
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no exact match found for bare `@@` hunk"), "{err}");
+        assert!(!err.contains("expected line 1"), "{err}");
+        assert!(err.contains("closest actual line 2"), "{err}");
+
+        let too_short = "--- a/a.txt\n+++ b/a.txt\n@@\n line1\n line2\n-line3\n+new\n";
+        let parsed = parse_patch(too_short).unwrap();
+        let err = apply_hunks(&parsed.files[0].new_path, "line1\n", &parsed.files[0], false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bare `@@` hunk has 3 old lines"), "{err}");
+        assert!(err.contains("1 line(s) remaining from line 1"), "{err}");
     }
 
     #[test]
@@ -1521,7 +1745,7 @@ mod tests {
             })
             .collect();
         let content = format!("{}\n", old_lines.join("\n"));
-        let content = format!("{}{}", "\n".repeat(hunk.old_start - 1), content);
+        let content = format!("{}{}", "\n".repeat(hunk.old_start.unwrap() - 1), content);
         let (after, added, removed) = apply_hunks(&file.new_path, &content, file, false).unwrap();
         assert_eq!((added, removed), (4, 0));
         assert!(

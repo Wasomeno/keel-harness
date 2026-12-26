@@ -91,6 +91,9 @@ pub struct SubagentConfig {
     /// Expose `spawn_subagents` (fresh, persona-less subagents for parallel
     /// work). Default `false`.
     pub fresh: bool,
+    /// Allow the host to use deadlines and stall detection instead of profile
+    /// round caps, including budgets supplied by the model on individual calls.
+    pub unbounded_rounds: bool,
 }
 
 impl Default for SubagentConfig {
@@ -107,6 +110,7 @@ impl Default for SubagentConfig {
             allow_worktree: true,
             excluded_tools: Vec::new(),
             fresh: false,
+            unbounded_rounds: false,
         }
     }
 }
@@ -117,6 +121,19 @@ impl SubagentConfig {
             catalog,
             ..Self::default()
         }
+    }
+
+    pub fn without_round_limit(mut self) -> Self {
+        self.unbounded_rounds = true;
+        self
+    }
+
+    fn round_budget(&self, profile: Option<usize>, requested: Option<usize>) -> usize {
+        if self.unbounded_rounds {
+            return usize::MAX;
+        }
+        let ceiling = profile.unwrap_or(DEFAULT_CHILD_MAX_TURNS).clamp(1, MAX_CHILD_TURNS);
+        requested.unwrap_or(ceiling).clamp(1, ceiling)
     }
 
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
@@ -961,14 +978,7 @@ impl SubagentRuntime {
         let (child_permissions, _perm_forwarder) =
             scoped_permissions(&parent.permissions, &definition.name, &subagent_id);
 
-        let profile_max = definition
-            .max_turns
-            .unwrap_or(DEFAULT_CHILD_MAX_TURNS)
-            .clamp(1, MAX_CHILD_TURNS);
-        let child_max_turns = args
-            .max_turns
-            .map(|requested| requested.clamp(1, profile_max))
-            .unwrap_or(profile_max);
+        let child_max_turns = self.config.round_budget(definition.max_turns, args.max_turns);
 
         let mut child_limits = parent.limits.clone();
         child_limits.deadline = child_deadline;
@@ -1875,4 +1885,20 @@ fn compact_desc(text: &str, max_chars: usize) -> String {
     let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod round_budget_tests {
+    use super::*;
+
+    #[test]
+    fn subagent_round_override_is_host_specific() {
+        let config = SubagentConfig::default();
+        assert_eq!(config.round_budget(Some(24), None), 24);
+        assert_eq!(config.round_budget(Some(100), None), MAX_CHILD_TURNS);
+        assert_eq!(config.round_budget(Some(24), Some(7)), 7);
+        let config = config.without_round_limit();
+        assert_eq!(config.round_budget(Some(24), None), usize::MAX);
+        assert_eq!(config.round_budget(Some(24), Some(7)), usize::MAX);
+    }
 }

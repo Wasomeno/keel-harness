@@ -20,7 +20,7 @@
 //! or `apply_patch`. Counters are kept for the whole run and for each phase.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -62,7 +62,43 @@ const SKIP_DIRECTORIES: &[&str] = &[
     ".ruff_cache",
     ".tox",
     ".nox",
+    ".hypothesis",
+    "htmlcov",
+    "build",
+    "dist",
+    ".next",
+    ".cache",
+    "coverage",
 ];
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    SKIP_DIRECTORIES.contains(&name) || name.ends_with(".egg-info")
+}
+
+fn is_ignored_file_name(name: &str) -> bool {
+    matches!(name, ".DS_Store" | ".coverage")
+        || name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+        || name.ends_with("-wal")
+        || name.ends_with("-shm")
+}
+
+fn is_ignored_rel_path(rel: &[u8]) -> bool {
+    let mut parts = rel.split(|b| *b == b'/').peekable();
+    while let Some(part) = parts.next() {
+        let Ok(name) = std::str::from_utf8(part) else {
+            continue;
+        };
+        if parts.peek().is_some() {
+            if is_ignored_dir_name(name) {
+                return true;
+            }
+        } else if is_ignored_dir_name(name) || is_ignored_file_name(name) {
+            return true;
+        }
+    }
+    false
+}
 
 /// A count-based stall rule. `0` disables the rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -335,9 +371,16 @@ pub(crate) struct BudgetState {
     last_call_summary: String,
     repeat_streak: usize,
     last_failing: BTreeSet<String>,
+    last_failure_excerpt: Option<u64>,
+    last_scope: String,
+    green: HashSet<String>,
+    baseline: Option<u64>,
+    transcript: Option<PathBuf>,
+    retained: Option<bool>,
     unshrunk_runs: usize,
     seen_results: HashSet<u64>,
     reserve_sent: bool,
+    files: BTreeMap<PathBuf, u64>,
     workspace_before: Option<u64>,
     turn_progress: bool,
 }
@@ -353,9 +396,16 @@ impl BudgetState {
             last_call_summary: String::new(),
             repeat_streak: 0,
             last_failing: BTreeSet::new(),
+            last_failure_excerpt: None,
+            last_scope: String::new(),
+            green: HashSet::new(),
+            baseline: None,
+            transcript: None,
+            retained: None,
             unshrunk_runs: 0,
             seen_results: HashSet::new(),
             reserve_sent: false,
+            files: BTreeMap::new(),
             workspace_before: None,
             turn_progress: false,
         }
@@ -377,10 +427,6 @@ impl BudgetState {
         self.counters.run.mutations
     }
 
-    pub(crate) fn test_runs(&self) -> usize {
-        self.counters.run.test_runs
-    }
-
     /// Resets all per-run state. Configuration is kept.
     pub(crate) fn reset(&mut self) {
         self.counters = ProgressCounters::default();
@@ -390,30 +436,82 @@ impl BudgetState {
         self.last_call_summary.clear();
         self.repeat_streak = 0;
         self.last_failing.clear();
+        self.last_failure_excerpt = None;
+        self.last_scope.clear();
+        self.green.clear();
+        self.baseline = None;
+        self.retained = None;
         self.unshrunk_runs = 0;
         self.seen_results.clear();
         self.reserve_sent = false;
+        self.files.clear();
         self.workspace_before = None;
         self.turn_progress = false;
     }
 
-    /// Starts a turn and takes the workspace baseline.
-    pub(crate) fn begin_turn(&mut self, root: &Path) {
-        self.turn_progress = false;
-        self.workspace_before = if self.is_enabled() {
-            workspace_fingerprint(root)
-        } else {
-            None
-        };
+    pub(crate) fn start_task(&mut self, root: &Path, transcript: Option<&Path>) {
+        self.transcript = transcript.and_then(|path| path.canonicalize().ok());
+        self.reset();
+        if self.config.premature_finish {
+            self.baseline = fingerprint(root, true, self.transcript.as_deref());
+        }
     }
 
-    /// A fresh workspace scan, used after a turn that executed tools.
-    pub(crate) fn scan(&self, root: &Path) -> Option<u64> {
-        if self.is_enabled() {
-            workspace_fingerprint(root)
-        } else {
-            None
+    pub(crate) fn reconcile(&mut self, root: &Path) {
+        self.retained = self.baseline.and_then(|before| {
+            fingerprint(root, true, self.transcript.as_deref()).map(|after| before != after)
+        });
+    }
+
+    pub(crate) fn has_changes(&self) -> bool {
+        self.retained
+            .unwrap_or(self.mutations() > 0 || self.counters.run.workspace_changes > 0)
+    }
+
+    pub(crate) fn changed(&mut self) {
+        self.green.clear();
+        self.repeat_streak = 0;
+        self.counters.repeated_call_streak = 0;
+    }
+
+    // Carry the last complete scan across turns. A concurrent external edit is
+    // observable workspace change, never proof that a particular tool made it.
+    pub(crate) fn begin_turn(&mut self, root: &Path) {
+        self.turn_progress = false;
+        if self.is_enabled() && self.workspace_before.is_none() {
+            self.workspace_before = scan_tree(
+                root,
+                false,
+                self.transcript.as_deref(),
+                Some(&mut self.files),
+            );
         }
+    }
+
+    pub(crate) fn revision(&self, root: &Path) -> Option<u64> {
+        fingerprint(root, false, self.transcript.as_deref())
+    }
+
+    pub(crate) fn scan(&mut self, root: &Path) -> (Option<u64>, Vec<String>) {
+        if !self.is_enabled() {
+            return (None, Vec::new());
+        }
+        let mut current = BTreeMap::new();
+        let after = scan_tree(root, false, self.transcript.as_deref(), Some(&mut current));
+        let mut paths = Vec::new();
+        if self.workspace_before.is_some() && after.is_some() && self.workspace_before != after {
+            paths = current
+                .keys()
+                .filter(|p| current.get(*p) != self.files.get(*p))
+                .chain(self.files.keys().filter(|p| !current.contains_key(*p)))
+                .filter_map(|p| p.to_str())
+                .filter(|path| path.len() <= 160 && !path.chars().any(char::is_control))
+                .take(crate::working_memory::MAX_FILES)
+                .map(str::to_owned)
+                .collect();
+        }
+        self.files = current;
+        (after, paths)
     }
 
     /// Records one finished tool call. `test_run` is the parsed visible-test
@@ -475,10 +573,28 @@ impl BudgetState {
     fn observe_test_run(&mut self, run: &TestRun) {
         bump_phase(&mut self.counters, |phase| &mut phase.test_runs, 1);
 
+        if self.last_scope != run.command {
+            self.last_failing.clear();
+            self.last_failure_excerpt = None;
+            self.last_scope.clone_from(&run.command);
+            self.unshrunk_runs = 0;
+            self.counters.test_runs_without_shrink = 0;
+        }
         let new_set: BTreeSet<String> = run.failing_tests.iter().cloned().collect();
         let improved = match run.outcome {
-            TestOutcome::Passed => true,
+            TestOutcome::Passed => {
+                self.last_failure_excerpt = None;
+                self.green.insert(run.command.clone())
+            }
+            TestOutcome::Unknown | TestOutcome::Stale => {
+                self.last_failing.clear();
+                self.last_failure_excerpt = None;
+                self.unshrunk_runs = 0;
+                self.counters.test_runs_without_shrink = 0;
+                return;
+            }
             TestOutcome::Failed => {
+                self.green.remove(&run.command);
                 // Only a strict, non-empty subset is a real shrink. An empty
                 // set on a failed run usually means the output could not be
                 // parsed, which is not evidence of improvement.
@@ -496,7 +612,30 @@ impl BudgetState {
             self.turn_progress = true;
             self.repeat_streak = 0;
             self.counters.repeated_call_streak = 0;
+            self.last_failure_excerpt = None;
+        } else if run.outcome == TestOutcome::Failed && new_set.is_empty() {
+            // Keep mixed parsed->unparsed sequences non-stalling, while still
+            // detecting repeated identical failures on unparsed runners
+            // (check.py, go test, jest, SyntaxError).
+            if self.last_failing.is_empty()
+                && let Some(excerpt) = run.excerpt.as_deref()
+                && !excerpt.trim().is_empty()
+            {
+                let key = normalized_failure_key(excerpt);
+                if self.last_failure_excerpt == Some(key) {
+                    self.unshrunk_runs = self.unshrunk_runs.saturating_add(1);
+                } else {
+                    self.last_failure_excerpt = Some(key);
+                    self.unshrunk_runs = 1;
+                }
+                self.counters.test_runs_without_shrink = self.unshrunk_runs;
+            } else {
+                self.last_failure_excerpt = None;
+                self.unshrunk_runs = 0;
+                self.counters.test_runs_without_shrink = 0;
+            }
         } else if run.outcome == TestOutcome::Failed {
+            self.last_failure_excerpt = None;
             self.unshrunk_runs = self.unshrunk_runs.saturating_add(1);
             self.counters.test_runs_without_shrink = self.unshrunk_runs;
         }
@@ -515,9 +654,11 @@ impl BudgetState {
             if before != after {
                 bump_phase(&mut self.counters, |phase| &mut phase.workspace_changes, 1);
                 self.turn_progress = true;
+                self.counters.phase = ProgressPhase::Implementing;
             }
         }
 
+        self.workspace_before = workspace_after;
         saturating_add(&mut self.counters.run.turns, 1);
         match self.counters.phase {
             ProgressPhase::Exploring => {
@@ -535,6 +676,15 @@ impl BudgetState {
         }
         self.counters.idle_turns = self.idle_turns;
         self.turn_progress = false;
+    }
+
+    pub(crate) fn needs_recovery(&self) -> bool {
+        (self.config.unshrunk_test_runs > 2 && self.unshrunk_runs == 2)
+            || (self.config.repeated_calls > 2 && self.repeat_streak == 2)
+    }
+
+    pub(crate) fn note_recovery_prompt(&mut self) {
+        saturating_add(&mut self.counters.soft_budget_prompts, 1);
     }
 
     pub(crate) fn note_verify_prompt(&mut self) {
@@ -588,7 +738,9 @@ impl BudgetState {
                     "{} consecutive completed turns produced no successful write, edit or apply_patch, no workspace change, no visible-test improvement and no new tool result",
                     self.idle_turns
                 ),
-                next_step: "stop reading and make one concrete edit with write, edit or apply_patch in the file under test, then run the narrowest visible test".to_owned(),
+                next_step:
+                    "identify the missing evidence and try a different approach before continuing"
+                        .to_owned(),
             });
         }
         None
@@ -603,16 +755,17 @@ impl BudgetState {
         if self.reserve_sent || turns_left == 0 || turns_left >= self.config.reserve_turns {
             return None;
         }
-        if self.counters.run.mutations > 0 {
+        if self.has_changes() {
             return None;
         }
         self.reserve_sent = true;
         saturating_add(&mut self.counters.soft_budget_prompts, 1);
         Some(format!(
             "{RESERVE_PROMPT_PREFIX} only {turns_left} turn(s) remain before the harness stops. \
-             No file has changed yet. Land the smallest correct edit now with write, edit or \
-             apply_patch; stop reading files. Run one narrow visible test only if a turn remains. \
-             The harness stops hard at the turn cap even if the workspace is unchanged."
+             No file has changed yet. If this task requires code changes, land the smallest correct \
+             edit now with write, edit or apply_patch; stop reading files and run one narrow visible \
+             test only if a turn remains. If the user asked for an analysis or read-only answer, \
+             do not edit files — summarize your findings now. The harness stops hard at the turn cap."
         ))
     }
 }
@@ -660,73 +813,314 @@ fn short(text: &str, max_chars: usize) -> String {
     short
 }
 
-/// A deterministic, order-independent fingerprint of the workspace's file
-/// metadata. It is a scan, not a watcher: no filesystem events, no dependency,
-/// and no assumption that the workspace is a git repository.
-///
-/// Paths, file lengths and modification times (or symlink targets) are mixed
-/// commutatively, so `read_dir` order does not matter. Errors on individual
-/// entries are skipped; a failure to read the workspace root returns `None`.
-/// The walk is capped at `MAX_SCAN_ENTRIES`, so a very large tree is only
-/// partially observed; the mutation counters remain the primary evidence.
-pub(crate) fn workspace_fingerprint(root: &Path) -> Option<u64> {
+/// Normalizes dynamic addresses/numbers/whitespace so repeated unparsed test
+/// failures hash identically across timing jitter.
+fn normalized_failure_key(excerpt: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let mut chars = excerpt.chars().peekable();
+    let mut last_space = true;
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            if !last_space {
+                ' '.hash(&mut hasher);
+                last_space = true;
+            }
+            continue;
+        }
+        last_space = false;
+        if ch == '0' && matches!(chars.peek(), Some('x' | 'X')) {
+            chars.next();
+            while chars.peek().is_some_and(char::is_ascii_hexdigit) {
+                chars.next();
+            }
+            "<hex>".hash(&mut hasher);
+        } else if ch.is_ascii_digit() {
+            while chars.peek().is_some_and(|c| c.is_ascii_digit() || *c == '.') {
+                chars.next();
+            }
+            "<n>".hash(&mut hasher);
+        } else {
+            ch.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Skip the session log and caches. Uses O(dirty) git status in repositories;
+/// falls back to a bounded tree walk outside git. Incomplete scans yield `None`.
+fn fingerprint(root: &Path, contents: bool, transcript: Option<&Path>) -> Option<u64> {
+    scan_tree(root, contents, transcript, None)
+}
+
+fn git_fingerprint(
+    root: &Path,
+    contents: bool,
+    transcript: Option<&Path>,
+    mut files: Option<&mut BTreeMap<PathBuf, u64>>,
+) -> Option<Option<u64>> {
+    use std::io::Read;
+    let git = |args: &[&str]| -> Option<std::process::Output> {
+        std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .ok()
+    };
+    let prefix_out = git(&["rev-parse", "--show-prefix"])?;
+    if !prefix_out.status.success() {
+        return None;
+    }
+    let prefix = prefix_out
+        .stdout
+        .strip_suffix(b"\n")
+        .unwrap_or(&prefix_out.stdout);
+    let prefix_str = std::str::from_utf8(prefix).ok()?;
+    let subtree = format!("HEAD:{}", prefix_str.trim_end_matches('/'));
+    let head_out = git(&["rev-parse", "--verify", "--quiet", &subtree])?;
+    let head_bytes = if head_out.status.success() {
+        head_out.stdout
+    } else if head_out.status.code() == Some(1) {
+        Vec::new()
+    } else {
+        return Some(None);
+    };
+    let status_out = git(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+        ".",
+    ])?;
+    if !status_out.status.success() {
+        return Some(None);
+    }
+    let workspace = match keel_tools::Workspace::open(root) {
+        Ok(ws) => ws,
+        Err(_) => return Some(None),
+    };
+    let mut remaining = 128 * 1024 * 1024u64;
+    let mut combined = DefaultHasher::new();
+    head_bytes.hash(&mut combined);
+    let mut entries = 0usize;
+    for entry in status_out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(rel_bytes) = entry.get(3..).and_then(|p| p.strip_prefix(prefix)) else {
+            return Some(None);
+        };
+        if entry.starts_with(b"??") && is_ignored_rel_path(rel_bytes) {
+            continue;
+        }
+        entries = entries.saturating_add(1);
+        if entries > MAX_SCAN_ENTRIES {
+            return Some(None);
+        }
+        #[cfg(unix)]
+        let rel_path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(rel_bytes))
+        };
+        #[cfg(not(unix))]
+        let rel_path = match std::str::from_utf8(rel_bytes) {
+            Ok(s) => PathBuf::from(s),
+            Err(_) => return Some(None),
+        };
+        let full_path = root.join(&rel_path);
+        if Some(full_path.as_path()) == transcript {
+            continue;
+        }
+        let mut hasher = DefaultHasher::new();
+        entry.hash(&mut hasher);
+        match fs::symlink_metadata(&full_path) {
+            Ok(meta) if meta.is_symlink() => {
+                if let Ok(target) = fs::read_link(&full_path) {
+                    target.hash(&mut hasher);
+                } else {
+                    return Some(None);
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                if contents {
+                    let Some(rel_str) = rel_path.to_str() else {
+                        return Some(None);
+                    };
+                    let Ok(mut file) = workspace.open_existing(rel_str) else {
+                        return Some(None);
+                    };
+                    let mut buf = [0u8; 16384];
+                    loop {
+                        let Ok(n) = file.read(&mut buf) else {
+                            return Some(None);
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Some(next) = remaining.checked_sub(n as u64) else {
+                            return Some(None);
+                        };
+                        remaining = next;
+                        hasher.write(&buf[..n]);
+                    }
+                } else {
+                    meta.len().hash(&mut hasher);
+                    if let Ok(modified) = meta.modified()
+                        && let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH)
+                    {
+                        since_epoch.as_nanos().hash(&mut hasher);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some(None),
+        }
+        let value = hasher.finish();
+        if let Some(files) = files.as_mut() {
+            files.insert(rel_path, value);
+        }
+        value.hash(&mut combined);
+    }
+    Some(Some(combined.finish()))
+}
+
+fn scan_tree(
+    root: &Path,
+    contents: bool,
+    transcript: Option<&Path>,
+    mut files: Option<&mut BTreeMap<PathBuf, u64>>,
+) -> Option<u64> {
+    if let Some(git_result) = git_fingerprint(root, contents, transcript, files.as_deref_mut()) {
+        return git_result;
+    }
+    use std::io::Read;
+    let workspace = keel_tools::Workspace::open(root).ok()?;
+    let mut remaining = 128 * 1024 * 1024u64;
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut fingerprint = 0u64;
     let mut entries = 0usize;
-    let mut root_read = false;
 
     while let Some(directory) = stack.pop() {
-        let Ok(read) = fs::read_dir(&directory) else {
-            continue;
+        let read = match fs::read_dir(&directory) {
+            Ok(read) => read,
+            Err(_) if directory == root => return None,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
         };
-        if directory == root {
-            root_read = true;
-        }
-        for entry in read.flatten() {
+        for entry in read {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return None,
+            };
             entries = entries.saturating_add(1);
             if entries > MAX_SCAN_ENTRIES {
-                break;
+                return None;
             }
             let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            let Ok(file_type) = entry.file_type() else {
+            if Some(path.as_path()) == transcript {
                 continue;
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return None,
             };
 
             let mut hasher = DefaultHasher::new();
             relative.hash(&mut hasher);
             if file_type.is_dir() {
-                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                    if SKIP_DIRECTORIES.contains(&name) {
-                        continue;
-                    }
+                if let Some(name) = path.file_name().and_then(|name| name.to_str())
+                    && is_ignored_dir_name(name)
+                {
+                    continue;
                 }
                 stack.push(path);
+                continue;
             } else if file_type.is_symlink() {
-                if let Ok(target) = fs::read_link(&path) {
-                    target.hash(&mut hasher);
+                let Ok(target) = fs::read_link(&path) else {
+                    continue;
+                };
+                target.hash(&mut hasher);
+            } else if !file_type.is_file() {
+                continue;
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_ignored_file_name)
+            {
+                continue;
+            } else if contents {
+                let Some(rel_str) = relative.to_str() else {
+                    continue;
+                };
+                let mut file = match workspace.open_existing(rel_str) {
+                    Ok(file) => file,
+                    Err(_) => continue,
+                };
+                let mut buffer = [0; 16384];
+                loop {
+                    let n = match file.read(&mut buffer) {
+                        Ok(n) => n,
+                        Err(_) => return None,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    remaining = remaining.checked_sub(n as u64)?;
+                    hasher.write(&buffer[..n]);
                 }
             } else if let Ok(metadata) = entry.metadata() {
                 metadata.len().hash(&mut hasher);
-                if let Ok(modified) = metadata.modified() {
-                    if let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH) {
-                        since_epoch.as_nanos().hash(&mut hasher);
-                    }
+                if let Ok(modified) = metadata.modified()
+                    && let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH)
+                {
+                    since_epoch.as_nanos().hash(&mut hasher);
                 }
             } else {
                 continue;
             }
-            fingerprint = fingerprint.wrapping_add(hasher.finish());
-        }
-        if entries > MAX_SCAN_ENTRIES {
-            break;
+            let value = hasher.finish();
+            if let Some(files) = files.as_mut() {
+                files.insert(relative.to_path_buf(), value);
+            }
+            fingerprint = fingerprint.wrapping_add(value);
         }
     }
-
-    if !root_read {
-        return None;
-    }
-    Some(fingerprint ^ (entries as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    Some(fingerprint)
 }
 
 #[cfg(test)]
@@ -840,17 +1234,17 @@ mod tests {
         state.observe_test_run(&failed(&["a", "b"]));
         state.observe_test_run(&failed(&[]));
         state.observe_test_run(&failed(&[]));
-        assert_eq!(
-            state.stall().unwrap().signal,
-            StallSignal::TestFailuresUnshrunk
-        );
+        assert!(state.stall().is_none());
+        assert_eq!(state.counters.run.test_improvements, 0);
     }
 
     #[test]
     fn the_reserve_prompt_waits_below_the_reserve_and_needs_no_mutation() {
         let mut state = BudgetState::new(config());
         assert!(state.reserve_prompt(2).is_none(), "2 is not below 2");
-        assert!(state.reserve_prompt(1).is_some());
+        let prompt = state.reserve_prompt(1).expect("reserve prompt");
+        assert!(prompt.contains("read-only"), "{prompt}");
+        assert!(prompt.contains("do not edit files"), "{prompt}");
         assert!(state.reserve_prompt(1).is_none(), "it fires once");
         assert_eq!(state.counters().soft_budget_prompts, 1);
 
@@ -870,11 +1264,121 @@ mod tests {
     }
 
     #[test]
+    fn scans_keep_bounded_paths_for_changes_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = BudgetState::new(BudgetConfig::benchmark());
+        state.start_task(dir.path(), None);
+        state.begin_turn(dir.path());
+        let path = dir.path().join("result");
+        std::fs::write(&path, "new").unwrap();
+        let (after, paths) = state.scan(dir.path());
+        assert_eq!(paths, ["result"]);
+        state.finish_turn(after);
+        state.begin_turn(dir.path());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state.scan(dir.path()).1, ["result"]);
+    }
+
+    #[test]
+    fn retained_delta_excludes_caches_noops_and_reverted_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dirty");
+        std::fs::write(&file, "one").unwrap();
+        let mut state = BudgetState::new(BudgetConfig::benchmark());
+        state.start_task(dir.path(), None);
+        std::fs::write(&file, "two").unwrap();
+        state.reconcile(dir.path());
+        assert!(state.has_changes());
+        std::fs::write(&file, "one").unwrap();
+        std::fs::create_dir(dir.path().join("__pycache__")).unwrap();
+        std::fs::write(dir.path().join("__pycache__/cache"), "artifact").unwrap();
+        state.reconcile(dir.path());
+        assert!(!state.has_changes());
+    }
+
+    #[test]
+    fn identical_green_requires_a_new_revision_and_failures_require_the_same_scope() {
+        let mut state = BudgetState::new(config());
+        for _ in 0..5 {
+            state.observe_test_run(&passed());
+        }
+        assert_eq!(state.counters.run.test_improvements, 1);
+        state.changed();
+        state.observe_test_run(&passed());
+        assert_eq!(state.counters.run.test_improvements, 2);
+        for name in ["pytest a", "pytest b", "pytest c"] {
+            let mut run = failed(&["f"]);
+            run.command = name.into();
+            state.observe_test_run(&run);
+        }
+        assert!(state.stall().is_none());
+    }
+
+    #[test]
+    fn repeated_unparsed_failures_stall_after_normalized_match() {
+        let mut state = BudgetState::new(config());
+        let first = TestRun {
+            command: "python3 tests/check.py".to_owned(),
+            outcome: TestOutcome::Failed,
+            failing_tests: Vec::new(),
+            excerpt: Some("FAIL at 0x12ab in 0.12s: expected 'a' got 'b'".to_owned()),
+        };
+        let second = TestRun {
+            command: "python3 tests/check.py".to_owned(),
+            outcome: TestOutcome::Failed,
+            failing_tests: Vec::new(),
+            excerpt: Some("FAIL at 0x99ff in 0.45s: expected 'a' got 'b'".to_owned()),
+        };
+        state.observe_test_run(&first);
+        assert!(state.stall().is_none());
+        state.observe_test_run(&second);
+        assert_eq!(
+            state.stall().unwrap().signal,
+            StallSignal::TestFailuresUnshrunk
+        );
+    }
+
+    #[test]
+    fn git_revision_ignores_caches_and_detects_dirty_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(dir.path().join("app.py"), "x = 1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        let before = fingerprint(dir.path(), true, None).unwrap();
+        std::fs::create_dir(dir.path().join(".hypothesis")).unwrap();
+        std::fs::write(dir.path().join(".hypothesis/cache"), "junk").unwrap();
+        std::fs::write(dir.path().join(".coverage"), "junk").unwrap();
+        let after_cache = fingerprint(dir.path(), true, None).unwrap();
+        assert_eq!(before, after_cache);
+        std::fs::write(dir.path().join("app.py"), "x = 2\n").unwrap();
+        let after_edit = fingerprint(dir.path(), true, None).unwrap();
+        assert_ne!(before, after_edit);
+    }
+
+    #[test]
     fn a_workspace_scan_sees_a_new_file() {
         let directory = tempfile::tempdir().unwrap();
-        let before = workspace_fingerprint(directory.path()).unwrap();
+        let before = fingerprint(directory.path(), false, None).unwrap();
         std::fs::write(directory.path().join("new.txt"), "hello").unwrap();
-        let after = workspace_fingerprint(directory.path()).unwrap();
+        let after = fingerprint(directory.path(), false, None).unwrap();
         assert_ne!(before, after);
     }
 }

@@ -862,10 +862,12 @@ async fn chat_sends_and_records_the_default_prompt() {
     );
 
     let requests = provider.requests().await;
-    assert_eq!(
-        system_text(&requests[0].json()),
-        Some(DEFAULT_SYSTEM_PROMPT),
-        "the request carries the default prompt"
+    let body = requests[0].json();
+    let sent = system_text(&body).expect("system prompt sent");
+    assert!(
+        sent.starts_with(DEFAULT_SYSTEM_PROMPT.trim_end())
+            && sent.contains("Tool routing (code mode):"),
+        "the request carries the default prompt plus code-mode routing: {sent}"
     );
 
     let directory = keel_core::store::project_dir(data.path(), workspace.path());
@@ -899,10 +901,11 @@ async fn chat_appends_system_text_to_the_default() {
 
     let expected = format!("{DEFAULT_SYSTEM_PROMPT}{SYSTEM_PROMPT_SEPARATOR}Answer in haiku.");
     let requests = provider.requests().await;
-    assert_eq!(
-        system_text(&requests[0].json()),
-        Some(expected.as_str()),
-        "--system appends after the default"
+    let body = requests[0].json();
+    let sent = system_text(&body).expect("system prompt sent");
+    assert!(
+        sent.starts_with(&expected) && sent.contains("Tool routing (code mode):"),
+        "--system appends after the default before code-mode routing: {sent}"
     );
 
     let directory = keel_core::store::project_dir(data.path(), workspace.path());
@@ -2386,7 +2389,8 @@ async fn chat_subagents_runs_child_streams_progress_and_persists_logs() {
         stdout.contains("| subagents in 300 out 50"),
         "stdout missing subagent usage rollup:\n{stdout}"
     );
-    let child_id = stderr.lines()
+    let child_id = stderr
+        .lines()
         .filter_map(|line| line.split_once("[subagent:"))
         .find_map(|(_, rest)| rest.split_once("/explore] started").map(|(id, _)| id))
         .expect("started event carries the child's id");
@@ -2400,7 +2404,9 @@ async fn chat_subagents_runs_child_streams_progress_and_persists_logs() {
         "stderr missing child tool line:\n{stderr}"
     );
     assert!(
-        stderr.contains(&format!("[subagent:{child_id}/explore] finished (end, 2 turns, in 300 out 50")),
+        stderr.contains(&format!(
+            "[subagent:{child_id}/explore] finished (end, 2 turns, in 300 out 50"
+        )),
         "stderr missing subagent finish line:\n{stderr}"
     );
 
@@ -2649,7 +2655,7 @@ async fn tool_mode_env_and_flag_precedence_and_invalid_env_validation() {
     assert!(!bad.status.success());
     let bad_stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(
-        bad_stderr.contains("KEEL_TOOL_MODE must be `code` or `direct`"),
+        bad_stderr.contains("KEEL_TOOL_MODE must be `code`, `direct` or `hybrid`"),
         "{bad_stderr}"
     );
     let project_dir = keel_core::store::project_dir(data.path(), workspace.path());
@@ -2728,4 +2734,60 @@ async fn chat_default_code_mode_plan_blocks_writes_and_allows_reads() {
             .contains(keel_core::plan_mode_prompt(bash_available).trim()),
         "default code-mode --plan must still inject the matching plan-mode prompt"
     );
+}
+
+#[tokio::test]
+async fn hybrid_exposes_direct_edits_and_scripted_inspection() {
+    let provider = FauxProvider::start(vec![
+        tool_turn("w", "write", r#"{"path":"out","content":"done"}"#),
+        answer_turn("done"),
+    ])
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let out = command(data.path(), &provider)
+        .args(chat_args(workspace.path(), "write"))
+        .args(["--tool-mode", "hybrid"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out);
+    let requests = provider.requests().await;
+    let body = requests[0].json();
+    let names = tool_names(&body);
+    for tool in ["script", "write", "edit", "apply_patch"] {
+        assert!(names.contains(&tool));
+    }
+    assert!(!names.contains(&"bash"));
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("out")).unwrap(),
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn require_changes_compares_dirty_content_and_ignores_unrelated_preexisting_files() {
+    for (actions, expected) in [(false, 3), (true, 0)] {
+        let workspace = git_workspace();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("app.py"), "dirty").unwrap();
+        std::fs::write(workspace.path().join("other"), "untracked").unwrap();
+        let mut turns = vec![];
+        if actions {
+            turns.push(tool_turn(
+                "w",
+                "write",
+                r#"{"path":"app.py","content":"other"}"#,
+            ));
+        }
+        turns.push(answer_turn("done"));
+        let provider = FauxProvider::start(turns).await;
+        let output = command(data.path(), &provider)
+            .args(chat_args(workspace.path(), "edit"))
+            .args(["--tool-mode", "direct", "--require-changes"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{:?}", output);
+    }
 }

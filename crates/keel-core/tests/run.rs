@@ -324,7 +324,12 @@ async fn timing_probe_separates_tool_commit_headers_and_delayed_text() {
     observed.push(headers);
     assert!(rx.try_recv().is_err(), "body is still held");
     send_body.send(()).unwrap();
-    for phase in [FirstMeaningfulEvent, FirstText, ProviderTerminal, RequestFinished] {
+    for phase in [
+        FirstMeaningfulEvent,
+        FirstText,
+        ProviderTerminal,
+        RequestFinished,
+    ] {
         let sample = next_timing(&mut rx).await;
         assert_eq!((sample.request, sample.phase), (Some(2), phase));
         observed.push(sample);
@@ -334,7 +339,12 @@ async fn timing_probe_separates_tool_commit_headers_and_delayed_text() {
     assert_eq!(outcome.text(), "body-canary");
     assert!(observed.windows(2).all(|w| w[0].elapsed <= w[1].elapsed));
     let diagnostics = format!("{observed:?}");
-    for canary in ["prompt-canary", "tool-canary", "body-canary", dir.path().to_str().unwrap()] {
+    for canary in [
+        "prompt-canary",
+        "tool-canary",
+        "body-canary",
+        dir.path().to_str().unwrap(),
+    ] {
         assert!(!diagnostics.contains(canary));
     }
 }
@@ -1022,7 +1032,6 @@ async fn code_mode_tracks_mutations_tests_and_compaction_facts_across_resume() {
             return t.ok ? "verified" : t.text;
         "#,
         ),
-        answer_turn("first turn done"),
         answer_turn_with_usage(
             "Changed src.txt and patched.txt; ran ./test.py; nothing unverified.",
             9_000,
@@ -1100,7 +1109,7 @@ async fn code_mode_tracks_mutations_tests_and_compaction_facts_across_resume() {
     let memory = saw_memory.expect("threshold compaction ran on resume");
     assert!(memory.files_remembered >= 2, "{memory:?}");
     assert!(memory.commands_remembered >= 1, "{memory:?}");
-    let compacted_request = provider.requests().await[4].json().to_string();
+    let compacted_request = provider.requests().await[3].json().to_string();
     assert!(compacted_request.contains("src.txt"), "{compacted_request}");
     assert!(
         compacted_request.contains("patched.txt"),
@@ -1961,7 +1970,18 @@ async fn cancelling_a_dispatched_mutation_keeps_its_effect_unknown() {
     );
     drop(harness);
     drop(log);
-    let (_, _, history) = SessionLog::open(directory.path(), "cancel-unknown").unwrap();
+    let (saved, _, history) = SessionLog::open(directory.path(), "cancel-unknown").unwrap();
+    let mut resumed = Harness::new(
+        Session::new(route(provider.url().to_owned()), Client::new().unwrap())
+            .with_sink(Arc::new(saved)),
+        Arc::new(ToolRegistry::new()),
+        Workspace::open(directory.path()).unwrap(),
+    );
+    let ids: Vec<_> = resumed.pending_effects().keys().cloned().collect();
+    assert_eq!(ids.len(), 1);
+    assert!(resumed.resolve_effect(&ids[0]));
+    let (saved, _, _) = SessionLog::open(directory.path(), "cancel-unknown").unwrap();
+    assert!(keel_core::SessionSink::pending_effects(&saved).is_empty());
     let persisted: Vec<_> = history.iter().flat_map(|m| m.tool_results()).collect();
     assert_eq!(persisted.len(), 2);
     assert_eq!(persisted[0].1, live[0].1);
@@ -2729,7 +2749,6 @@ async fn cancellation_mid_stream_stops_reading_the_stream() {
     assert!(last.error.is_some());
 }
 
-
 #[cfg(unix)]
 mod bounded_list_read_contract {
     use super::*;
@@ -2737,8 +2756,12 @@ mod bounded_list_read_contract {
 
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [("a.txt", "ALLOWED_A\n"), ("b.txt", "WITHHELD_B\n"),
-            ("control.md", "OUT_OF_SCOPE\n"), (".hidden.txt", "HIDDEN_CONTROL\n")] {
+        for (name, text) in [
+            ("a.txt", "ALLOWED_A\n"),
+            ("b.txt", "WITHHELD_B\n"),
+            ("control.md", "OUT_OF_SCOPE\n"),
+            (".hidden.txt", "HIDDEN_CONTROL\n"),
+        ] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
         std::fs::create_dir(dir.path().join("deep")).unwrap();
@@ -2749,11 +2772,20 @@ mod bounded_list_read_contract {
     #[tokio::test]
     async fn explicit_scope_and_each_leaf_use_existing_permissions() {
         for mode in [ToolMode::CodeV1, ToolMode::Direct] {
-            let provider = FauxProvider::start(vec![tool_turn("bundle", "list_read", ARGS), answer_turn("done")]).await;
+            let provider = FauxProvider::start(vec![
+                tool_turn("bundle", "list_read", ARGS),
+                answer_turn("done"),
+            ])
+            .await;
             let dir = fixture();
             let (permission, mut rx) = PermissionGate::ask();
             let host = tokio::spawn(async move {
-                for (tool, path) in [("list_read", "."), ("glob", "."), ("read", "a.txt"), ("read", "b.txt")] {
+                for (tool, path) in [
+                    ("list_read", "."),
+                    ("glob", "."),
+                    ("read", "a.txt"),
+                    ("read", "b.txt"),
+                ] {
                     let req = rx.recv().await.unwrap();
                     assert_eq!(req.tool, tool);
                     if tool == "list_read" {
@@ -2762,103 +2794,496 @@ mod bounded_list_read_contract {
                     } else {
                         assert_eq!(req.arguments["path"], path);
                     }
-                    req.respond(if path == "b.txt" { keel_tools::PermissionDecision::deny("fixture") }
-                                else { keel_tools::PermissionDecision::Allow });
+                    req.respond(if path == "b.txt" {
+                        keel_tools::PermissionDecision::deny("fixture")
+                    } else {
+                        keel_tools::PermissionDecision::Allow
+                    });
                 }
                 assert!(rx.try_recv().is_err());
             });
-            let mut harness = build(provider.url().to_owned(), keel_tools::builtin::registry(), permission, dir.path())
-                .with_tool_mode(mode).with_bounded_list_read();
+            let mut harness = build(
+                provider.url().to_owned(),
+                keel_tools::builtin::registry(),
+                permission,
+                dir.path(),
+            )
+            .with_tool_mode(mode)
+            .with_bounded_list_read();
             let mut finished = Vec::new();
-            assert_eq!(harness.run("Read the scoped .txt files only", |event| {
-                if let RunEvent::ToolFinished{name, is_error, ..}=event { finished.push((name.to_owned(), is_error)); }
-            }).await.unwrap().stop, RunStop::EndTurn);
+            assert_eq!(
+                harness
+                    .run("Read the scoped .txt files only", |event| {
+                        if let RunEvent::ToolFinished { name, is_error, .. } = event {
+                            finished.push((name.to_owned(), is_error));
+                        }
+                    })
+                    .await
+                    .unwrap()
+                    .stop,
+                RunStop::EndTurn
+            );
             host.await.unwrap();
-            assert_eq!(finished, [("glob".into(),false),("read".into(),false),("read".into(),true),("list_read".into(),true)]);
+            assert_eq!(
+                finished,
+                [
+                    ("glob".into(), false),
+                    ("read".into(), false),
+                    ("read".into(), true),
+                    ("list_read".into(), true)
+                ]
+            );
             let rows = result_rows(&harness);
-            assert_eq!(rows.len(),1);
+            assert_eq!(rows.len(), 1);
             assert!(rows[0].2);
-            assert_eq!(serde_json::from_str::<Value>(&rows[0].1).unwrap(),
-                json!({"status":"partial","reason":"leaf_denied","files":[{"path":"a.txt","text":"ALLOWED_A\n"}]}));
+            assert_eq!(
+                serde_json::from_str::<Value>(&rows[0].1).unwrap(),
+                json!({"status":"partial","reason":"leaf_denied","files":[{"path":"a.txt","text":"ALLOWED_A\n"}]})
+            );
             let requests = provider.requests().await;
-            assert_eq!(requests.len(),2);
-            assert_eq!(requests[0].json()["tools"].as_array().unwrap().iter()
-                .filter(|t|t["function"]["name"]=="list_read").count(),1);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].json()["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| t["function"]["name"] == "list_read")
+                    .count(),
+                1
+            );
             let next = requests[1].json().to_string();
             assert!(next.contains("ALLOWED_A"));
-            assert!(["WITHHELD_B","OUT_OF_SCOPE","HIDDEN_CONTROL","NESTED_CONTROL"].iter()
-                .all(|marker| !next.contains(marker)));
+            assert!(
+                [
+                    "WITHHELD_B",
+                    "OUT_OF_SCOPE",
+                    "HIDDEN_CONTROL",
+                    "NESTED_CONTROL"
+                ]
+                .iter()
+                .all(|marker| !next.contains(marker))
+            );
         }
     }
 
     #[tokio::test]
     async fn denied_or_stopped_scope_dispatches_no_leaf() {
         for stop in [false, true] {
-            let provider = FauxProvider::start(vec![tool_turn("bundle","list_read",ARGS),answer_turn("done")]).await;
-            let dir=fixture();
-            let (gate,mut rx)=PermissionGate::ask();
-            let cancel=tokio_util::sync::CancellationToken::new();
-            let signal=cancel.clone();
-            let host=tokio::spawn(async move {
-                let q=rx.recv().await.unwrap();
-                assert_eq!(q.tool,"list_read");
-                if stop { signal.cancel(); } else { q.respond(keel_tools::PermissionDecision::deny("no")); }
+            let provider = FauxProvider::start(vec![
+                tool_turn("bundle", "list_read", ARGS),
+                answer_turn("done"),
+            ])
+            .await;
+            let dir = fixture();
+            let (gate, mut rx) = PermissionGate::ask();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let signal = cancel.clone();
+            let host = tokio::spawn(async move {
+                let q = rx.recv().await.unwrap();
+                assert_eq!(q.tool, "list_read");
+                if stop {
+                    signal.cancel();
+                } else {
+                    q.respond(keel_tools::PermissionDecision::deny("no"));
+                }
                 assert!(rx.try_recv().is_err());
             });
-            let mut h=build(provider.url().to_owned(),keel_tools::builtin::registry(),gate,dir.path())
-                .with_tool_mode(ToolMode::CodeV1).with_bounded_list_read().with_cancellation(cancel);
-            let mut started=Vec::new();
-            assert_eq!(h.run("Inspect", |event| if let RunEvent::ToolStarted{name,..}=event {
-                started.push(name.to_owned());
-            }).await.unwrap().stop, if stop {RunStop::Cancelled} else {RunStop::EndTurn});
+            let mut h = build(
+                provider.url().to_owned(),
+                keel_tools::builtin::registry(),
+                gate,
+                dir.path(),
+            )
+            .with_tool_mode(ToolMode::CodeV1)
+            .with_bounded_list_read()
+            .with_cancellation(cancel);
+            let mut started = Vec::new();
+            assert_eq!(
+                h.run("Inspect", |event| {
+                    if let RunEvent::ToolStarted { name, .. } = event {
+                        started.push(name.to_owned());
+                    }
+                })
+                .await
+                .unwrap()
+                .stop,
+                if stop {
+                    RunStop::Cancelled
+                } else {
+                    RunStop::EndTurn
+                }
+            );
             host.await.unwrap();
-            assert_eq!(started,["list_read"]);
-            let rows=result_rows(&h);
-            let value:Value=serde_json::from_str(&rows[0].1).unwrap();
+            assert_eq!(started, ["list_read"]);
+            let rows = result_rows(&h);
+            let value: Value = serde_json::from_str(&rows[0].1).unwrap();
             assert!(rows[0].2);
-            assert_eq!(value["status"],if stop {"cancelled"} else {"denied"});
-            assert_eq!(value["files"],json!([]));
-            let requests=provider.requests().await;
-            assert_eq!(requests.len(),if stop {1} else {2});
-            if !stop { assert!(!requests[1].json().to_string().contains("ALLOWED_A")); }
+            assert_eq!(value["status"], if stop { "cancelled" } else { "denied" });
+            assert_eq!(value["files"], json!([]));
+            let requests = provider.requests().await;
+            assert_eq!(requests.len(), if stop { 1 } else { 2 });
+            if !stop {
+                assert!(!requests[1].json().to_string().contains("ALLOWED_A"));
+            }
         }
     }
 
     #[tokio::test]
     async fn complete_reports_exact_records_but_plan_has_no_operation() {
-        for plan in [false,true] {
-            let provider=FauxProvider::start(vec![tool_turn("bundle","list_read",ARGS),answer_turn("done")]).await;
-            let dir=fixture();
-            let mut h=build(provider.url().to_owned(),keel_tools::builtin::registry(),PermissionGate::AllowAll,dir.path())
-                .with_tool_mode(ToolMode::CodeV1).with_bounded_list_read().with_plan_mode(plan);
-            assert_eq!(h.run("Inspect", |_| {}).await.unwrap().stop,RunStop::EndTurn);
-            let rows=result_rows(&h);
-            let value:Value=serde_json::from_str(&rows[0].1).unwrap();
-            assert_eq!(value["status"],if plan {"unavailable"} else {"complete"});
-            assert_eq!(rows[0].2,plan);
-            assert_eq!(value["files"],if plan {json!([])} else {json!([
-              {"path":"a.txt","text":"ALLOWED_A\n"},{"path":"b.txt","text":"WITHHELD_B\n"}])});
-            assert_eq!(provider.requests().await[0].json()["tools"].as_array().unwrap().iter()
-                .any(|t|t["function"]["name"]=="list_read"),!plan);
+        for plan in [false, true] {
+            let provider = FauxProvider::start(vec![
+                tool_turn("bundle", "list_read", ARGS),
+                answer_turn("done"),
+            ])
+            .await;
+            let dir = fixture();
+            let mut h = build(
+                provider.url().to_owned(),
+                keel_tools::builtin::registry(),
+                PermissionGate::AllowAll,
+                dir.path(),
+            )
+            .with_tool_mode(ToolMode::CodeV1)
+            .with_bounded_list_read()
+            .with_plan_mode(plan);
+            assert_eq!(
+                h.run("Inspect", |_| {}).await.unwrap().stop,
+                RunStop::EndTurn
+            );
+            let rows = result_rows(&h);
+            let value: Value = serde_json::from_str(&rows[0].1).unwrap();
+            assert_eq!(
+                value["status"],
+                if plan { "unavailable" } else { "complete" }
+            );
+            assert_eq!(rows[0].2, plan);
+            assert_eq!(
+                value["files"],
+                if plan {
+                    json!([])
+                } else {
+                    json!([
+              {"path":"a.txt","text":"ALLOWED_A\n"},{"path":"b.txt","text":"WITHHELD_B\n"}])
+                }
+            );
+            assert_eq!(
+                provider.requests().await[0].json()["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "list_read"),
+                !plan
+            );
         }
     }
 
     struct OwnTool;
     impl Tool for OwnTool {
-        fn name(&self) -> &str { "list_read" }
-        fn spec(&self) -> ToolSpec { tool_spec(self.name(),"Independent fixture tool",json!({"type":"object"})) }
-        fn execute<'a>(&'a self,_:Value,_:&'a ToolContext)->ToolFuture<'a> {
-            Box::pin(async {ToolOutcome::ok("EMBEDDER_TOOL")})
+        fn name(&self) -> &str {
+            "list_read"
+        }
+        fn spec(&self) -> ToolSpec {
+            tool_spec(
+                self.name(),
+                "Independent fixture tool",
+                json!({"type":"object"}),
+            )
+        }
+        fn execute<'a>(&'a self, _: Value, _: &'a ToolContext) -> ToolFuture<'a> {
+            Box::pin(async { ToolOutcome::ok("EMBEDDER_TOOL") })
         }
     }
     #[tokio::test]
     async fn custom_tool_name_keeps_ownership() {
-        let provider=FauxProvider::start(vec![tool_turn("bundle","list_read","{}"),answer_turn("done")]).await;
-        let dir=fixture();
-        let mut registry=keel_tools::builtin::registry();
+        let provider = FauxProvider::start(vec![
+            tool_turn("bundle", "list_read", "{}"),
+            answer_turn("done"),
+        ])
+        .await;
+        let dir = fixture();
+        let mut registry = keel_tools::builtin::registry();
         registry.register(OwnTool);
-        let mut h=build(provider.url().to_owned(),registry,PermissionGate::AllowAll,dir.path()).with_bounded_list_read();
-        assert_eq!(h.run("run fixture", |_| {}).await.unwrap().stop,RunStop::EndTurn);
-        assert_eq!(result_rows(&h),vec![("bundle".into(),"EMBEDDER_TOOL".into(),false)]);
+        let mut h = build(
+            provider.url().to_owned(),
+            registry,
+            PermissionGate::AllowAll,
+            dir.path(),
+        )
+        .with_bounded_list_read();
+        assert_eq!(
+            h.run("run fixture", |_| {}).await.unwrap().stop,
+            RunStop::EndTurn
+        );
+        assert_eq!(
+            result_rows(&h),
+            vec![("bundle".into(), "EMBEDDER_TOOL".into(), false)]
+        );
     }
+}
+
+#[tokio::test]
+async fn code_and_hybrid_modes_inject_routing_prompts_and_accurate_errors() {
+    for (mode, expected_header, expected_err) in [
+        (
+            ToolMode::CodeV1,
+            "Tool routing (code mode):",
+            "only available inside script in code mode",
+        ),
+        (
+            ToolMode::Hybrid,
+            "Tool routing (hybrid mode):",
+            "only available inside script in hybrid mode",
+        ),
+    ] {
+        let provider = FauxProvider::start(vec![
+            tool_turn("bad", "read", r#"{"path":"a.txt"}"#),
+            answer_turn("done"),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = build(
+            provider.url().to_owned(),
+            keel_tools::builtin::registry(),
+            PermissionGate::AllowAll,
+            dir.path(),
+        )
+        .with_tool_mode(mode);
+        let outcome = h.run("inspect", |_| {}).await.unwrap();
+        assert_eq!(outcome.stop, RunStop::EndTurn);
+
+        let requests = provider.requests().await;
+        let sys = requests[0].json()["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(sys.contains(expected_header), "{mode:?}: {sys}");
+        assert!(sys.contains("read"), "{mode:?}: {sys}");
+        if mode == ToolMode::Hybrid {
+            assert!(
+                sys.contains("Call edit, write, apply_patch directly")
+                    || sys.contains("Call apply_patch, edit, write directly")
+                    || (sys.contains("apply_patch")
+                        && sys.contains("edit")
+                        && sys.contains("write")
+                        && sys.contains("directly as top-level tools")),
+                "{sys}"
+            );
+        }
+
+        let rejected = requests[1].json().to_string();
+        assert!(rejected.contains(expected_err), "{mode:?}: {rejected}");
+        assert!(
+            rejected.contains("tools.read(args)"),
+            "{mode:?}: {rejected}"
+        );
+    }
+
+    let provider = FauxProvider::start(vec![answer_turn("ok")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut direct = build(
+        provider.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        dir.path(),
+    )
+    .with_tool_mode(ToolMode::Direct);
+    assert_eq!(
+        direct.run("hello", |_| {}).await.unwrap().stop,
+        RunStop::EndTurn
+    );
+    let sys = provider.requests().await[0].json()["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!sys.contains("Tool routing ("), "{sys}");
+}
+
+#[tokio::test]
+async fn verification_reserve_scales_with_max_turns_uses_mode_wording_and_separates_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
+    let mut turns = vec![tool_turn(
+        "w1",
+        "write",
+        r#"{"path":"a.txt","content":"after\n"}"#,
+    )];
+    // Turns 2..=6 inspect; with max_turns=8 and reserve_turns=5, proportional
+    // reserve is min(5, 8/4) = 2, so the reserve prompt waits until after turn 6
+    // (2 turns left) instead of firing at turn 4 (4 turns left).
+    for i in 2..=6 {
+        turns.push(tool_turn(
+            &format!("r{i}"),
+            "read",
+            r#"{"path":"a.txt"}"#,
+        ));
+    }
+    // Turn 7 returns no tool calls (1 turn left): skip_late_verify avoids
+    // double-prompting [verify] right after Verification reserve fired.
+    turns.push(answer_turn("finished"));
+    let provider = FauxProvider::start(turns).await;
+    let budget = keel_core::BudgetConfig {
+        reserve_turns: 5,
+        expect_tests: true,
+        premature_finish: false,
+        ..keel_core::BudgetConfig::default()
+    };
+    let mut h = build(
+        provider.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        dir.path(),
+    )
+    .with_budget(budget)
+    .with_test_loop()
+    .with_max_turns(8)
+    .with_tool_mode(ToolMode::Hybrid);
+
+    let outcome = h.run("update a.txt", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.turns, 7);
+    assert_eq!(outcome.progress.verify_prompts, 0);
+    assert_eq!(outcome.progress.soft_budget_prompts, 1);
+
+    let requests = provider.requests().await;
+    assert!(
+        !requests[4].json().to_string().contains("Verification reserve:"),
+        "must not fire at 4 turns left on an 8-turn budget"
+    );
+    assert!(
+        !requests[5].json().to_string().contains("Verification reserve:"),
+        "must not fire at 3 turns left on an 8-turn budget"
+    );
+    let turn7 = requests[6].json().to_string();
+    assert!(
+        turn7.contains("Verification reserve: 2 turns left."),
+        "{turn7}"
+    );
+    assert!(
+        turn7.contains("with bash inside script now"),
+        "{turn7}"
+    );
+    assert!(!turn7.contains("directly now"), "{turn7}");
+}
+
+#[tokio::test]
+async fn reasoning_only_max_tokens_retries_once_and_non_reasoning_fails_immediately() {
+    let reasoning_length = || {
+        Turn::sse(vec![
+            Chunk::text("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n"),
+            Chunk::text("data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"overthinking...\"}}]}\n\n"),
+            Chunk::text("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"),
+        ])
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![reasoning_length(), answer_turn("recovered")]).await;
+    let mut h = build(
+        provider.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        dir.path(),
+    )
+    .with_max_turns(4);
+    let outcome = h.run("solve it", |_| {}).await.unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    assert_eq!(outcome.turns, 2);
+    assert_eq!(outcome.text(), "recovered");
+    let reqs = provider.requests().await;
+    assert!(
+        reqs[1]
+            .json()
+            .to_string()
+            .contains("hit the output length limit while reasoning")
+    );
+
+    // A second reasoning-only length truncation stops as Failed.
+    let provider2 = FauxProvider::start(vec![reasoning_length(), reasoning_length()]).await;
+    let mut h2 = build(
+        provider2.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        dir.path(),
+    )
+    .with_max_turns(4);
+    let outcome2 = h2.run("solve it", |_| {}).await.unwrap();
+    assert_eq!(outcome2.stop, RunStop::Failed);
+    assert_eq!(outcome2.turns, 2);
+
+    // Non-reasoning text truncated at length still fails immediately.
+    let text_length = Turn::sse(vec![
+        Chunk::text("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}\n\n"),
+        Chunk::text("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"),
+    ]);
+    let provider3 = FauxProvider::start(vec![text_length]).await;
+    let mut h3 = build(
+        provider3.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        dir.path(),
+    )
+    .with_max_turns(4);
+    let outcome3 = h3.run("solve it", |_| {}).await.unwrap();
+    assert_eq!(outcome3.stop, RunStop::Failed);
+    assert_eq!(outcome3.turns, 1);
+}
+
+#[tokio::test]
+async fn script_child_errors_expose_preview_and_cancelled_runs_write_result_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = FauxProvider::start(vec![
+        tool_turn(
+            "s1",
+            "script",
+            r#"{"label":"Reading missing file","code":"tools.read({ path: 'missing.txt' }); return 'done';"}"#,
+        ),
+        answer_turn("ok"),
+    ])
+    .await;
+    let mut h = build(
+        provider.url().to_owned(),
+        keel_tools::builtin::registry(),
+        PermissionGate::AllowAll,
+        dir.path(),
+    )
+    .with_tool_mode(ToolMode::CodeV1);
+    let mut child_err_preview = None;
+    let outcome = h
+        .run("check", |ev| {
+            if let RunEvent::ToolFinished {
+                name: "read",
+                is_error: true,
+                preview,
+                ..
+            } = ev
+            {
+                child_err_preview = Some(preview.to_owned());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop, RunStop::EndTurn);
+    let preview = child_err_preview.expect("read error emitted");
+    assert_ne!(preview, "result retained inside script");
+    assert!(preview.contains("missing.txt"), "{preview}");
+
+    // Cancelled runs must persist a structured `result` record.
+    let data = tempfile::tempdir().unwrap();
+    let meta = SessionMeta::new("cancel-test", "test", "gpt-4.1", "openai_chat");
+    let log = SessionLog::create(data.path(), &meta).unwrap();
+    let log_path = log.path().to_path_buf();
+    let provider_c = FauxProvider::start(vec![answer_turn("never")]).await;
+    let session =
+        Session::new(route(provider_c.url().to_owned()), Client::new().unwrap())
+            .with_sink(Arc::new(log));
+    let mut hc = Harness::new(
+        session,
+        Arc::new(keel_tools::builtin::registry()),
+        Workspace::open(dir.path()).unwrap(),
+    );
+    hc.cancellation_token().cancel();
+    assert_eq!(hc.run("stop", |_| {}).await.unwrap().stop, RunStop::Cancelled);
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        text.contains(r#""type":"result""#) && text.contains(r#""stop":"cancelled""#),
+        "{text}"
+    );
 }
